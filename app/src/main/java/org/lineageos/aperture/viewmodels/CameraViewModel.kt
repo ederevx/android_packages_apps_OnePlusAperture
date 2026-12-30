@@ -1844,8 +1844,7 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
         if (inSingleCaptureMode.value ||
             photo.extensionMode != ExtensionMode.NONE ||
             photo.photoOutputFormat != PhotoOutputFormat.JPEG ||
-            photo.photoCaptureMode ==
-            ImageCapture.CAPTURE_MODE_ZERO_SHUTTER_LAG
+            photo.photoCaptureMode == ImageCapture.CAPTURE_MODE_ZERO_SHUTTER_LAG
         ) {
             return null
         }

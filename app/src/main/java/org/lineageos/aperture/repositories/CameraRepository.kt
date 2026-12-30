@@ -160,15 +160,20 @@ class CameraRepository(
                 .availableCaptureRequestKeys
                 .toSet()
         } catch (e: CameraAccessException) {
-            Log.w(LOG_TAG, "Unable to query capture request keys for camera $cameraId", e)
-            emptySet()
+            logRequestKeysFailure(cameraId, e)
         } catch (e: IllegalArgumentException) {
-            Log.w(LOG_TAG, "Unable to query capture request keys for camera $cameraId", e)
-            emptySet()
+            logRequestKeysFailure(cameraId, e)
         } catch (e: SecurityException) {
-            Log.w(LOG_TAG, "Unable to query capture request keys for camera $cameraId", e)
-            emptySet()
+            logRequestKeysFailure(cameraId, e)
         }
+    }
+
+    private fun logRequestKeysFailure(
+        cameraId: String,
+        exception: Exception,
+    ): Set<CaptureRequest.Key<*>> {
+        Log.w(LOG_TAG, "Unable to query capture request keys for camera $cameraId", exception)
+        return emptySet()
     }
 
     private fun requireCameraPermission() = require(

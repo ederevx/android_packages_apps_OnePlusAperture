@@ -1759,8 +1759,8 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
     ): CaptureRequestOptions {
         check(
             manualControls == null ||
-                    configuration is CameraConfiguration.Photo &&
-                    configuration.extensionMode == ExtensionMode.NONE
+                (configuration is CameraConfiguration.Photo &&
+                    configuration.extensionMode == ExtensionMode.NONE)
         )
 
         val options = configuration.camera2Options
@@ -1779,12 +1779,8 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
             .setEdgeMode(options.edgeMode)
             .setNoiseReductionMode(options.noiseReductionMode)
             .setShadingMode(options.shadingMode)
-            .setColorCorrectionAberrationMode(
-                options.colorCorrectionAberrationMode
-            )
-            .setDistortionCorrectionMode(
-                options.distortionCorrectionMode
-            )
+            .setColorCorrectionAberrationMode(options.colorCorrectionAberrationMode)
+            .setDistortionCorrectionMode(options.distortionCorrectionMode)
             .setHotPixelMode(options.hotPixelMode)
             .setManualControls(manualControls)
             .build()
@@ -2002,6 +1998,8 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
 
     private fun showManualExposureDialog() {
         val limits = viewModel.manualExposureLimits.value ?: return
+        val sensitivityRange = limits.sensitivity.first.toLong()..limits.sensitivity.last.toLong()
+        val exposureRange = limits.exposureTimeNs
 
         val content = layoutInflater.inflate(R.layout.dialog_manual_exposure, null, false)
         val manualIsoLabel = content.findViewById<TextView>(R.id.manualIsoLabel)
@@ -2011,10 +2009,10 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
 
         val current = viewModel.manualControls.value
         var sensitivity = current?.sensitivity ?: ManualControls.midpointOf(
-            limits.sensitivity.first.toLong()..limits.sensitivity.last.toLong()
+            sensitivityRange
         ).toInt().coerceIn(limits.sensitivity)
         var exposureTimeNs = current?.exposureTimeNs ?: ManualControls.midpointOf(
-            limits.exposureTimeNs
+            exposureRange
         )
 
         fun refreshLabels() {
@@ -2037,28 +2035,24 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
             )
         }
 
-        manualIso.valueFrom = 0f
-        manualIso.valueTo = 1f
-        manualShutter.valueFrom = 0f
-        manualShutter.valueTo = 1f
         manualIso.value = ManualControls.positionOf(
             sensitivity.toLong(),
-            limits.sensitivity.first.toLong()..limits.sensitivity.last.toLong(),
+            sensitivityRange,
         )
         manualShutter.value = ManualControls.positionOf(
             exposureTimeNs,
-            limits.exposureTimeNs,
+            exposureRange,
         )
 
         manualIso.addOnChangeListener { _, value, _ ->
             sensitivity = ManualControls.valueAt(
                 value,
-                limits.sensitivity.first.toLong()..limits.sensitivity.last.toLong(),
+                sensitivityRange,
             ).toInt().coerceIn(limits.sensitivity)
             refreshLabels()
         }
         manualShutter.addOnChangeListener { _, value, _ ->
-            exposureTimeNs = ManualControls.valueAt(value, limits.exposureTimeNs)
+            exposureTimeNs = ManualControls.valueAt(value, exposureRange)
             refreshLabels()
         }
 
@@ -2105,25 +2099,33 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
 
     private fun formatShutterSpeed(exposureTimeNs: Long): String {
         if (exposureTimeNs <= 0L) {
-            return "${exposureTimeNs} ns"
+            return resources.getString(R.string.manual_exposure_nanoseconds, exposureTimeNs)
         }
 
         if (exposureTimeNs < NANOSECONDS_PER_SECOND) {
             val reciprocal = NANOSECONDS_PER_SECOND.toDouble() / exposureTimeNs
             val rounded = reciprocal.roundToLong()
             return if (abs(reciprocal - rounded) < 0.01) {
-                "1/${rounded} s"
+                resources.getString(R.string.manual_exposure_shutter_fraction, rounded)
             } else {
-                "1/${String.format(Locale.US, "%.1f", reciprocal)} s"
+                String.format(
+                    Locale.US,
+                    resources.getString(R.string.manual_exposure_shutter_fraction_decimal),
+                    reciprocal,
+                )
             }
         }
 
         val seconds = exposureTimeNs / NANOSECONDS_PER_SECOND.toDouble()
         val rounded = seconds.roundToLong()
         return if (abs(seconds - rounded) < 0.001) {
-            "${rounded} s"
+            resources.getString(R.string.manual_exposure_seconds, rounded)
         } else {
-            String.format(Locale.US, "%.2f s", seconds)
+            String.format(
+                Locale.US,
+                resources.getString(R.string.manual_exposure_seconds_decimal),
+                seconds,
+            )
         }
     }
 

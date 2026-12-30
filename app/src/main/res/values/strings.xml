@@ -47,6 +47,11 @@
     <string name="manual_exposure">Pro</string>
     <string name="manual_exposure_title">Manual exposure</string>
     <string name="manual_exposure_iso">ISO %1$d</string>
+    <string name="manual_exposure_nanoseconds">%1$d ns</string>
+    <string name="manual_exposure_seconds">%1$d s</string>
+    <string name="manual_exposure_seconds_decimal">%1$.2f s</string>
+    <string name="manual_exposure_shutter_fraction">1/%1$d s</string>
+    <string name="manual_exposure_shutter_fraction_decimal">1/%1$.1f s</string>
     <string name="manual_exposure_shutter">Shutter speed: %1$s</string>
     <string name="manual_exposure_summary">ISO %1$d\n%2$s</string>
     <string name="manual_exposure_content_description">Manual exposure, ISO %1$d, shutter speed %2$s</string>
