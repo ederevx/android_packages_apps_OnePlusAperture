@@ -41,6 +41,7 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
@@ -73,6 +74,7 @@ import org.lineageos.aperture.models.CameraConfiguration
 import org.lineageos.aperture.models.CameraFacing
 import org.lineageos.aperture.models.CameraMode
 import org.lineageos.aperture.models.CameraState
+import org.lineageos.aperture.models.CaptureRequestSession
 import org.lineageos.aperture.models.ColorCorrectionAberrationMode
 import org.lineageos.aperture.models.DistortionCorrectionMode
 import org.lineageos.aperture.models.EdgeMode
@@ -82,6 +84,7 @@ import org.lineageos.aperture.models.GridMode
 import org.lineageos.aperture.models.HardwareKey
 import org.lineageos.aperture.models.HotPixelMode
 import org.lineageos.aperture.models.IslandItem
+import org.lineageos.aperture.models.ManualControls
 import org.lineageos.aperture.models.NoiseReductionMode
 import org.lineageos.aperture.models.PhotoOutputFormat
 import org.lineageos.aperture.models.Rotation
@@ -189,6 +192,41 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
             started = SharingStarted.Eagerly,
             replay = 1,
         )
+
+    private val captureRequestSession = CaptureRequestSession<CameraConfiguration, ManualControls>(
+        cameraIdOf = { configuration -> configuration.camera.cameraId },
+        reconcileManualControls = { previousConfiguration, configuration, controls ->
+            if (controls == null) {
+                null
+            } else {
+                ManualControls.reconcile(
+                    previousCameraId = previousConfiguration?.camera?.cameraId,
+                    newCameraId = configuration.camera.cameraId,
+                    controls = controls,
+                    limits = manualLimits(configuration),
+                )
+            }
+        },
+        onFailure = { failureKind ->
+            when (failureKind) {
+                CaptureRequestSession.FailureKind.MANUAL_EXPOSURE ->
+                    emitEvent(Event.ManualExposureError(persistent = false))
+
+                CaptureRequestSession.FailureKind.CAMERA_CONFIGURATION ->
+                    emitEvent(Event.CameraConfigurationError)
+            }
+        },
+    )
+
+    private val _manualControls = MutableStateFlow<ManualControls?>(null)
+    val manualControls = _manualControls.asStateFlow()
+
+    private val _captureRequestReady = MutableStateFlow(false)
+    val captureRequestReady = _captureRequestReady.asStateFlow()
+
+    private val _captureRequestState =
+        MutableStateFlow<CaptureRequestSession.State<CameraConfiguration, ManualControls>?>(null)
+    val captureRequestState = _captureRequestState.asStateFlow()
 
     /**
      * The current camera.
@@ -379,16 +417,21 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
         wantedFlashMode,
         forceTorch,
         cameraConfiguration,
-    ) { supportedFlashModes, wantedFlashMode, forceTorch, cameraConfiguration ->
-        val flashMode = wantedFlashMode.takeIf { it in supportedFlashModes } ?: FlashMode.OFF
+        manualControls,
+    ) { supportedFlashModes, wantedFlashMode, forceTorch, cameraConfiguration, manualControls ->
+        if (manualControls != null) {
+            FlashMode.OFF
+        } else {
+            val flashMode = wantedFlashMode.takeIf { it in supportedFlashModes } ?: FlashMode.OFF
 
-        val shouldForceTorch = forceTorch
-                && cameraConfiguration.cameraMode == CameraMode.PHOTO
-                && FlashMode.TORCH in cameraConfiguration.camera.supportedFlashModes
+            val shouldForceTorch = forceTorch
+                    && cameraConfiguration.cameraMode == CameraMode.PHOTO
+                    && FlashMode.TORCH in cameraConfiguration.camera.supportedFlashModes
 
-        when (shouldForceTorch) {
-            true -> FlashMode.TORCH
-            false -> flashMode
+            when (shouldForceTorch) {
+                true -> FlashMode.TORCH
+                false -> flashMode
+            }
         }
     }
         .flowOn(Dispatchers.IO)
@@ -404,8 +447,10 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
     val isFlashButtonEnabled = combine(
         cameraState,
         cameraMode,
-    ) { cameraState, cameraMode ->
-        cameraState == CameraState.IDLE || cameraMode == CameraMode.VIDEO
+        manualControls,
+    ) { cameraState, cameraMode, manualControls ->
+        manualControls == null &&
+                (cameraState == CameraState.IDLE || cameraMode == CameraMode.VIDEO)
     }
         .flowOn(Dispatchers.IO)
         .stateIn(
@@ -587,9 +632,10 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
     val isShutterButtonEnabled = combine(
         cameraMode,
         cameraState,
-    ) { cameraMode, cameraState ->
+        captureRequestReady,
+    ) { cameraMode, cameraState, captureRequestReady ->
         when (cameraState) {
-            CameraState.IDLE -> true
+            CameraState.IDLE -> cameraMode != CameraMode.PHOTO || captureRequestReady
             CameraState.COUNTDOWN -> cameraMode == CameraMode.VIDEO
             CameraState.TAKING_PHOTO -> false
             CameraState.PRE_RECORDING_VIDEO -> false
@@ -931,10 +977,17 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
             }
 
             launch {
-                exposureCompensationIndex.collectLatest { exposureCompensationIndex ->
-                    cameraController.cameraControl?.setExposureCompensationIndex(
-                        exposureCompensationIndex
-                    )
+                combine(
+                    exposureCompensationIndex,
+                    manualControls,
+                ) { exposureCompensationIndex, manualControls ->
+                    exposureCompensationIndex.takeIf { manualControls == null }
+                }.collectLatest { exposureCompensationIndex ->
+                    if (exposureCompensationIndex != null) {
+                        cameraController.cameraControl?.setExposureCompensationIndex(
+                            exposureCompensationIndex
+                        )
+                    }
                 }
             }
 
@@ -979,6 +1032,10 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
      * [initialCameraMode] and [initialCameraFacing] must be initialized.
      */
     suspend fun initializeCameraConfiguration(): Boolean {
+        if (_cameraConfiguration.value != null) {
+            return true
+        }
+
         val cameraMode = initialCameraMode
         val cameraFacing = initialCameraFacing
 
@@ -992,7 +1049,7 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
             cameraMode = cameraMode,
         )
 
-        _cameraConfiguration.value = cameraConfiguration
+        publishCameraConfiguration(cameraConfiguration)
 
         return true
     }
@@ -1025,8 +1082,9 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
     }
 
     fun takePhoto() {
-        // Bail out if a photo is already being taken
-        if (cameraState.value == CameraState.TAKING_PHOTO) {
+        if (cameraState.value != CameraState.IDLE ||
+            !_captureRequestReady.value
+        ) {
             return
         }
 
@@ -1313,6 +1371,10 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
      * @return true if the flash mode was changed, false otherwise
      */
     fun cycleFlashMode(forceTorch: Boolean): Boolean {
+        if (_manualControls.value != null) {
+            return false
+        }
+
         val cameraConfiguration = _cameraConfiguration.value ?: return false
 
         // Long-press is supported only on photo mode and if torch mode is available
@@ -1386,8 +1448,12 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
     /**
      * Cycle the extension mode.
      */
-    fun cycleExtensionMode() =
-        updateConfiguration<CameraConfiguration.Photo> { cameraConfiguration ->
+    fun cycleExtensionMode(): Boolean {
+        if (_manualControls.value != null) {
+            return false
+        }
+
+        return updateConfiguration<CameraConfiguration.Photo> { cameraConfiguration ->
             val supportedExtensionModes = cameraConfiguration.camera.supportedExtensionModes
             val extensionMode = supportedExtensionModes.toList().sorted().next(
                 cameraConfiguration.extensionMode
@@ -1399,6 +1465,7 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
                 extensionMode = extensionMode,
             )
         }
+    }
 
     /**
      * Cycle the photo aspect ratio.
@@ -1537,6 +1604,90 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
         this.exposureCompensationLevel.value = exposureCompensationLevel
     }
 
+    fun setManualControls(controls: ManualControls?): Boolean {
+        if (cameraState.value != CameraState.IDLE) {
+            return false
+        }
+
+        val configuration = _cameraConfiguration.value ?: return false
+
+        if (controls != null) {
+            val limits = manualLimits(configuration) ?: return false
+
+            if (!limits.contains(controls)) {
+                return false
+            }
+        }
+
+        if (_manualControls.value == controls) {
+            return true
+        }
+
+        if (controls != null) {
+            forceTorch.value = false
+            cameraController.flashMode = FlashMode.OFF
+        }
+
+        if (captureRequestSession.setManualControls(controls)) {
+            syncCaptureRequestSession()
+        }
+        return true
+    }
+
+    fun beginCameraBinding(configuration: CameraConfiguration): Long? {
+        val bindingRevision = captureRequestSession.beginBinding(configuration)
+        if (bindingRevision != null) {
+            syncCaptureRequestSession()
+        }
+        return bindingRevision
+    }
+
+    fun endCameraBinding(bindingRevision: Long) {
+        if (captureRequestSession.endBinding(bindingRevision)) {
+            syncCaptureRequestSession()
+        }
+    }
+
+    fun isCurrentCaptureRequestState(
+        bindingRevision: Long,
+        state: CaptureRequestSession.State<CameraConfiguration, ManualControls>,
+        configuration: CameraConfiguration,
+    ): Boolean = captureRequestSession.isCurrentRequestState(
+        bindingRevision,
+        state,
+        configuration,
+    )
+
+    suspend fun <T> runCameraBinding(
+        bindingRevision: Long,
+        block: suspend () -> T,
+    ): CaptureRequestSession.BindingResult<T> {
+        val result = captureRequestSession.runBinding(
+            bindingRevision = bindingRevision,
+            block = block,
+        )
+        syncCaptureRequestSession()
+        return result
+    }
+
+    fun onCameraBindingFailed(bindingRevision: Long) {
+        if (captureRequestSession.onBindingFailed(bindingRevision) != null) {
+            syncCaptureRequestSession()
+        }
+    }
+
+    fun onCaptureRequestApplied(revision: Long) {
+        if (captureRequestSession.onRequestApplied(revision)) {
+            syncCaptureRequestSession()
+        }
+    }
+
+    fun onCaptureRequestFailed(revision: Long) {
+        if (captureRequestSession.onRequestFailed(revision) != null) {
+            syncCaptureRequestSession()
+        }
+    }
+
     /**
      * Apply the specified zoom smoothly. The value will be automatically clamped
      * between min and max.
@@ -1639,6 +1790,42 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
         return compatibleCameras.firstOrNull { camera ->
             camera.cameraFacing == cameraFacing
         } ?: compatibleCameras.firstOrNull()
+    }
+
+    @androidx.annotation.OptIn(ExperimentalZeroShutterLag::class)
+    private fun manualLimits(
+        configuration: CameraConfiguration?,
+    ): ManualControls.Limits? {
+        val photo = configuration as? CameraConfiguration.Photo
+            ?: return null
+
+        if (inSingleCaptureMode.value ||
+            photo.extensionMode != ExtensionMode.NONE ||
+            photo.photoOutputFormat != PhotoOutputFormat.JPEG ||
+            photo.photoCaptureMode ==
+            ImageCapture.CAPTURE_MODE_ZERO_SHUTTER_LAG
+        ) {
+            return null
+        }
+
+        return photo.camera.manualExposureLimits
+    }
+
+    private fun publishCameraConfiguration(
+        configuration: CameraConfiguration,
+    ) {
+        if (!captureRequestSession.publishConfiguration(configuration)) {
+            return
+        }
+
+        _cameraConfiguration.value = configuration
+        syncCaptureRequestSession()
+    }
+
+    private fun syncCaptureRequestSession() {
+        _manualControls.value = captureRequestSession.manualControls
+        _captureRequestReady.value = captureRequestSession.requestReady
+        _captureRequestState.value = captureRequestSession.requestState
     }
 
     @androidx.annotation.OptIn(ExperimentalZeroShutterLag::class)
@@ -1854,7 +2041,7 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
             T::class.safeCast(currentCameraConfiguration)?.let {
                 val newCameraConfiguration = block(it)
 
-                _cameraConfiguration.value = newCameraConfiguration
+                publishCameraConfiguration(newCameraConfiguration)
 
                 true
             } ?: false

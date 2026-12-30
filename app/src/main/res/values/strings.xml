@@ -44,6 +44,9 @@
     <string name="effect_face_retouch">FACE RETOUCH</string>
     <string name="effect_auto">AUTO</string>
 
+    <string name="camera_configuration_error">Couldn\'t configure camera</string>
+    <string name="manual_exposure_error">Couldn\'t apply manual exposure</string>
+
     <string name="grid_off">GRID OFF</string>
     <string name="grid_on_3">GRID 3x3</string>
     <string name="grid_on_4">GRID 4x4</string>

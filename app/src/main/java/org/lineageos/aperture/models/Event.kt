@@ -30,6 +30,18 @@ sealed interface Event {
     data object FlipCameraAnimation : Event
 
     /**
+     * Show a manual exposure request failure.
+     */
+    data class ManualExposureError(
+        val persistent: Boolean,
+    ) : Event
+
+    /**
+     * Show a camera configuration failure.
+     */
+    data object CameraConfigurationError : Event
+
+    /**
      * Photo capture event.
      */
     sealed interface PhotoCaptureStatus : Event {

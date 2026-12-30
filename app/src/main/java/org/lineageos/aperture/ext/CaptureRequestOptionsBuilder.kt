@@ -15,6 +15,7 @@ import org.lineageos.aperture.models.DistortionCorrectionMode
 import org.lineageos.aperture.models.EdgeMode
 import org.lineageos.aperture.models.FrameRate
 import org.lineageos.aperture.models.HotPixelMode
+import org.lineageos.aperture.models.ManualControls
 import org.lineageos.aperture.models.NoiseReductionMode
 import org.lineageos.aperture.models.ShadingMode
 import org.lineageos.aperture.models.VideoStabilizationMode
@@ -141,4 +142,21 @@ fun CaptureRequestOptions.Builder.setHotPixelMode(
         HotPixelMode.HIGH_QUALITY -> CameraMetadata.HOT_PIXEL_MODE_HIGH_QUALITY
         null -> null
     }
+)
+
+@androidx.camera.camera2.interop.ExperimentalCamera2Interop
+fun CaptureRequestOptions.Builder.setManualControls(
+    controls: ManualControls?,
+) = setOrClearCaptureRequestOption(
+    CaptureRequest.CONTROL_AE_MODE,
+    controls?.let { CameraMetadata.CONTROL_AE_MODE_OFF },
+).setOrClearCaptureRequestOption(
+    CaptureRequest.SENSOR_SENSITIVITY,
+    controls?.sensitivity,
+).setOrClearCaptureRequestOption(
+    CaptureRequest.SENSOR_EXPOSURE_TIME,
+    controls?.exposureTimeNs,
+).setOrClearCaptureRequestOption(
+    CaptureRequest.SENSOR_FRAME_DURATION,
+    controls?.exposureTimeNs,
 )

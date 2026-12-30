@@ -7,6 +7,7 @@ package org.lineageos.aperture.models
 
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraMetadata
+import android.hardware.camera2.CaptureRequest
 import android.os.Build
 import androidx.annotation.OptIn
 import androidx.camera.camera2.interop.Camera2CameraInfo
@@ -40,6 +41,7 @@ class Camera private constructor(
     val logicalZoomRatios: SortedMap<Float, Float>,
     additionalVideoFrameRates: Map<Quality, Map<FrameRate, Boolean>>,
     val supportedExtensionModes: Set<Int>,
+    availableCaptureRequestKeys: Set<CaptureRequest.Key<*>>,
 ) {
     /**
      * The [androidx.camera.core.CameraSelector] for this camera.
@@ -69,6 +71,9 @@ class Camera private constructor(
 
     val exposureCompensationRange =
         cameraInfo.exposureState.exposureCompensationRange.toClosedRange<Int>()
+
+    val manualExposureLimits: ManualControls.Limits? =
+        readManualExposureLimits(availableCaptureRequestKeys)
 
     val intrinsicZoomRatio = cameraInfo.intrinsicZoomRatio
 
@@ -276,11 +281,58 @@ class Camera private constructor(
         mapper(it)
     }.toSet()
 
+    private fun readManualExposureLimits(
+        requestKeys: Set<CaptureRequest.Key<*>>,
+    ): ManualControls.Limits? {
+        if (cameraFacing != CameraFacing.BACK) {
+            return null
+        }
+
+        val capabilities = camera2CameraInfo.getCameraCharacteristic(
+            CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES
+        ) ?: return null
+
+        val aeModes = camera2CameraInfo.getCameraCharacteristic(
+            CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES
+        ) ?: return null
+
+        val iso = camera2CameraInfo.getCameraCharacteristic(
+            CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE
+        ) ?: return null
+
+        val exposure = camera2CameraInfo.getCameraCharacteristic(
+            CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE
+        ) ?: return null
+
+        val maxDuration = camera2CameraInfo.getCameraCharacteristic(
+            CameraCharacteristics.SENSOR_INFO_MAX_FRAME_DURATION
+        ) ?: return null
+
+        val requiredKeys = setOf<CaptureRequest.Key<*>>(
+            CaptureRequest.CONTROL_AE_MODE,
+            CaptureRequest.SENSOR_SENSITIVITY,
+            CaptureRequest.SENSOR_EXPOSURE_TIME,
+            CaptureRequest.SENSOR_FRAME_DURATION,
+        )
+
+        return ManualControls.Limits.fromCamera(
+            isBackFacing = true,
+            hasManualSensorCapability =
+                CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR in capabilities,
+            supportsAeOff = CameraMetadata.CONTROL_AE_MODE_OFF in aeModes,
+            hasRequiredRequestKeys = requestKeys.containsAll(requiredKeys),
+            sensitivityRange = iso.lower..iso.upper,
+            exposureTimeRange = exposure.lower..exposure.upper,
+            maxFrameDurationNs = maxDuration,
+        )
+    }
+
     companion object {
         fun fromCameraX(
             cameraXCameraInfo: CameraInfo,
             extensionsManager: ExtensionsManager,
             overlaysRepository: OverlaysRepository,
+            availableCaptureRequestKeys: Set<CaptureRequest.Key<*>>,
         ): Camera {
             val cameraId = Camera2CameraInfo.from(cameraXCameraInfo).cameraId
 
@@ -301,6 +353,7 @@ class Camera private constructor(
                 logicalZoomRatios,
                 additionalVideoFrameRates,
                 supportedExtensionModes,
+                availableCaptureRequestKeys,
             )
         }
     }

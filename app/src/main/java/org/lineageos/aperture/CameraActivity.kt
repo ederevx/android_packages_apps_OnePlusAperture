@@ -74,6 +74,7 @@ import coil3.request.fallback
 import coil3.size.Scale
 import coil3.video.VideoFrameDecoder
 import com.google.android.material.snackbar.Snackbar
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.collect
@@ -91,6 +92,7 @@ import org.lineageos.aperture.ext.setDistortionCorrectionMode
 import org.lineageos.aperture.ext.setEdgeMode
 import org.lineageos.aperture.ext.setFrameRate
 import org.lineageos.aperture.ext.setHotPixelMode
+import org.lineageos.aperture.ext.setManualControls
 import org.lineageos.aperture.ext.setNoiseReductionMode
 import org.lineageos.aperture.ext.setPadding
 import org.lineageos.aperture.ext.setShadingMode
@@ -105,11 +107,13 @@ import org.lineageos.aperture.models.CameraConfiguration
 import org.lineageos.aperture.models.CameraFacing
 import org.lineageos.aperture.models.CameraMode
 import org.lineageos.aperture.models.CameraState
+import org.lineageos.aperture.models.CaptureRequestSession
 import org.lineageos.aperture.models.Event
 import org.lineageos.aperture.models.FlashMode
 import org.lineageos.aperture.models.GestureAction
 import org.lineageos.aperture.models.GridMode
 import org.lineageos.aperture.models.HardwareKey
+import org.lineageos.aperture.models.ManualControls
 import org.lineageos.aperture.models.MediaType
 import org.lineageos.aperture.models.Permission
 import org.lineageos.aperture.models.PermissionState
@@ -518,7 +522,16 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         shutterButton.setOnClickListener {
             // Shutter animation
             when (viewModel.cameraMode.value) {
-                CameraMode.PHOTO -> startShutterAnimation(ShutterAnimation.PhotoCapture)
+                CameraMode.PHOTO -> {
+                    if (viewModel.cameraState.value != CameraState.IDLE ||
+                        !viewModel.captureRequestReady.value
+                    ) {
+                        return@setOnClickListener
+                    }
+
+                    startShutterAnimation(ShutterAnimation.PhotoCapture)
+                }
+
                 CameraMode.VIDEO -> {
                     if (countDownView.cancelCountDown()) {
                         viewModel.cameraState.value = CameraState.IDLE
@@ -668,6 +681,31 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                         forceTorchSnackbar.show()
                     }
 
+                    is Event.ManualExposureError -> {
+                        Snackbar.make(
+                            secondaryBottomBarLayout,
+                            R.string.manual_exposure_error,
+                            when (event.persistent) {
+                                true -> Snackbar.LENGTH_INDEFINITE
+                                false -> Snackbar.LENGTH_LONG
+                            },
+                        )
+                            .setAnchorView(secondaryBottomBarLayout)
+                            .setAction(android.R.string.ok) {}
+                            .show()
+                    }
+
+                    Event.CameraConfigurationError -> {
+                        Snackbar.make(
+                            secondaryBottomBarLayout,
+                            R.string.camera_configuration_error,
+                            Snackbar.LENGTH_INDEFINITE,
+                        )
+                            .setAnchorView(secondaryBottomBarLayout)
+                            .setAction(android.R.string.ok) {}
+                            .show()
+                    }
+
                     is Event.FlipCameraAnimation ->
                         (flipCameraButton.drawable as AnimatedVectorDrawable).start()
 
@@ -707,8 +745,64 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         }
 
         launch {
-            viewModel.cameraConfiguration.collectLatest { cameraConfiguration ->
-                bindCameraUseCases(cameraConfiguration)
+            viewModel.cameraConfiguration.collectLatest { configuration ->
+                val bindingRevision = viewModel.beginCameraBinding(configuration)
+                    ?: return@collectLatest
+
+                try {
+                    val binding = viewModel.runCameraBinding(bindingRevision) {
+                        bindCameraUseCases(configuration)
+                        viewModel.cameraController.initializationFuture.await()
+                        viewModel.cameraController.camera2CameraControl
+                    }
+
+                    val control = when (binding) {
+                        is CaptureRequestSession.BindingResult.Failure ->
+                            return@collectLatest
+
+                        is CaptureRequestSession.BindingResult.Success ->
+                            binding.value
+                    }
+
+                    if (control == null) {
+                        Log.wtf(
+                            LOG_TAG,
+                            "Camera2CameraControl not available even with camera ready?",
+                        )
+                        viewModel.onCameraBindingFailed(bindingRevision)
+                        return@collectLatest
+                    }
+
+                    viewModel.captureRequestState.collectLatest request@{ state ->
+                        val currentState = state ?: return@request
+
+                        if (!viewModel.isCurrentCaptureRequestState(
+                                bindingRevision,
+                                currentState,
+                                configuration,
+                            )
+                        ) {
+                            return@request
+                        }
+
+                        val options = buildCaptureRequestOptions(
+                            configuration,
+                            currentState.manualControls,
+                        )
+
+                        try {
+                            control.setCaptureRequestOptions(options).await()
+
+                            viewModel.onCaptureRequestApplied(currentState.revision)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            viewModel.onCaptureRequestFailed(currentState.revision)
+                        }
+                    }
+                } finally {
+                    viewModel.endCameraBinding(bindingRevision)
+                }
             }
         }
 
@@ -1630,52 +1724,48 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         // Bind camera controller to lifecycle
         viewModel.cameraController.bindToLifecycle(this)
 
-        // Wait for camera to be ready
-        lifecycleScope.launch {
-            viewModel.cameraController.initializationFuture.await()
-
-            val camera2CameraControl = viewModel.cameraController.camera2CameraControl ?: run {
-                Log.wtf(LOG_TAG, "Camera2CameraControl not available even with camera ready?")
-                return@launch
-            }
-
-            val camera2Options = cameraConfiguration.camera2Options
-
-            // Set Camera2 CaptureRequest options
-            camera2CameraControl.setCaptureRequestOptions(CaptureRequestOptions.Builder()
-                .setFrameRate(
-                    when (cameraConfiguration) {
-                        is CameraConfiguration.Video -> cameraConfiguration.videoFrameRate
-                        else -> null
-                    }
-                )
-                .setVideoStabilizationMode(
-                    when (cameraConfiguration) {
-                        is CameraConfiguration.Video -> when (
-                            cameraConfiguration.enableVideoStabilization
-                        ) {
-                            true -> VideoStabilizationMode.getMode(cameraConfiguration.camera)
-                            false -> null
-                        }
-
-                        else -> null
-                    } ?: VideoStabilizationMode.OFF
-                )
-                .setEdgeMode(camera2Options.edgeMode)
-                .setNoiseReductionMode(camera2Options.noiseReductionMode)
-                .setShadingMode(camera2Options.shadingMode)
-                .setColorCorrectionAberrationMode(camera2Options.colorCorrectionAberrationMode)
-                .setDistortionCorrectionMode(camera2Options.distortionCorrectionMode)
-                .setHotPixelMode(camera2Options.hotPixelMode)
-                .build()
-            )
-        }
-
         // Restore settings that can be set on the fly
         viewModel.setVideoMicrophoneEnabled(viewModel.videoMicMode.value)
 
         // Reset exposure level
         viewModel.setExposureCompensationLevel(0.5f)
+    }
+
+    private fun buildCaptureRequestOptions(
+        configuration: CameraConfiguration,
+        manualControls: ManualControls?,
+    ): CaptureRequestOptions {
+        check(
+            manualControls == null ||
+                    configuration is CameraConfiguration.Photo &&
+                    configuration.extensionMode == ExtensionMode.NONE
+        )
+
+        val options = configuration.camera2Options
+        val video = configuration as? CameraConfiguration.Video
+
+        return CaptureRequestOptions.Builder()
+            .setFrameRate(video?.videoFrameRate)
+            .setVideoStabilizationMode(
+                if (video?.enableVideoStabilization == true) {
+                    VideoStabilizationMode.getMode(video.camera)
+                        ?: VideoStabilizationMode.OFF
+                } else {
+                    VideoStabilizationMode.OFF
+                }
+            )
+            .setEdgeMode(options.edgeMode)
+            .setNoiseReductionMode(options.noiseReductionMode)
+            .setShadingMode(options.shadingMode)
+            .setColorCorrectionAberrationMode(
+                options.colorCorrectionAberrationMode
+            )
+            .setDistortionCorrectionMode(
+                options.distortionCorrectionMode
+            )
+            .setHotPixelMode(options.hotPixelMode)
+            .setManualControls(manualControls)
+            .build()
     }
 
     private fun updateGalleryButton(uri: Uri?, fromCapture: Boolean) {

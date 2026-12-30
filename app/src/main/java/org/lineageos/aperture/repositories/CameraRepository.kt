@@ -7,6 +7,10 @@ package org.lineageos.aperture.repositories
 
 import android.Manifest
 import android.content.Context
+import android.hardware.camera2.CameraAccessException
+import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CaptureRequest
+import android.util.Log
 import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.CameraInfo
@@ -134,17 +138,46 @@ class CameraRepository(
 
     private fun List<CameraInfo>.mapToCamera() = map { it.toCamera() }.sortedBy { it.cameraId }
 
-    private fun CameraInfo.toCamera() = Camera.fromCameraX(
-        this,
-        extensionsManager,
-        overlaysRepository,
-    )
+    private fun CameraInfo.toCamera(): Camera {
+        val cameraId = Camera2CameraInfo.from(this).cameraId
+
+        return Camera.fromCameraX(
+            this,
+            extensionsManager,
+            overlaysRepository,
+            availableRequestKeys(cameraId),
+        )
+    }
+
+    private fun availableRequestKeys(
+        cameraId: String,
+    ): Set<CaptureRequest.Key<*>> {
+        val manager = context.getSystemService(CameraManager::class.java)
+            ?: return emptySet()
+
+        return try {
+            manager.getCameraCharacteristics(cameraId)
+                .availableCaptureRequestKeys
+                .toSet()
+        } catch (e: CameraAccessException) {
+            Log.w(LOG_TAG, "Unable to query capture request keys for camera $cameraId", e)
+            emptySet()
+        } catch (e: IllegalArgumentException) {
+            Log.w(LOG_TAG, "Unable to query capture request keys for camera $cameraId", e)
+            emptySet()
+        } catch (e: SecurityException) {
+            Log.w(LOG_TAG, "Unable to query capture request keys for camera $cameraId", e)
+            emptySet()
+        }
+    }
 
     private fun requireCameraPermission() = require(
         context.permissionGranted(Manifest.permission.CAMERA)
     ) { "Camera permission not granted" }
 
     companion object {
+        private val LOG_TAG = CameraRepository::class.java.simpleName
+
         /**
          * List of main camera IDs. These should never be excluded.
          */
