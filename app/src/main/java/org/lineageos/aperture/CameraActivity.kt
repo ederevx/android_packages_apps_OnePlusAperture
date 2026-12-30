@@ -29,10 +29,13 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.HorizontalScrollView
 import android.widget.ImageButton
 import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.enableEdgeToEdge
@@ -75,6 +78,7 @@ import coil3.request.fallback
 import coil3.size.Scale
 import coil3.video.VideoFrameDecoder
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.google.android.material.materialswitch.MaterialSwitch
 import com.google.android.material.snackbar.Snackbar
 import com.google.android.material.slider.Slider
 import kotlinx.coroutines.CancellationException
@@ -127,6 +131,7 @@ import org.lineageos.aperture.models.TimerMode
 import org.lineageos.aperture.models.VideoDynamicRange
 import org.lineageos.aperture.models.VideoMirrorMode
 import org.lineageos.aperture.models.VideoStabilizationMode
+import org.lineageos.aperture.models.WhiteBalance
 import org.lineageos.aperture.ui.dialogs.LocationPermissionsDialog
 import org.lineageos.aperture.ui.dialogs.QrBottomSheetDialog
 import org.lineageos.aperture.ui.views.CameraModeSelectorLayout
@@ -444,7 +449,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         videoFrameRateButton.setOnClickListener { viewModel.cycleVideoFrameRate() }
         videoDynamicRangeButton.setOnClickListener { viewModel.cycleVideoDynamicRange() }
         effectButton.setOnClickListener { viewModel.cycleExtensionMode() }
-        manualExposureButton.setOnClickListener { showManualExposureDialog() }
+        manualExposureButton.setOnClickListener { showManualControlsDialog() }
         gridButton.setOnClickListener { viewModel.cycleGridMode() }
         timerButton.setOnClickListener { viewModel.toggleTimerMode() }
         micButton.setOnClickListener { viewModel.toggleVideoMicrophoneEnabled() }
@@ -1310,8 +1315,8 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
 
         launch {
             viewModel.manualControlLimits.collectLatest { manualControlLimits ->
-                manualExposureButton.isVisible = manualControlLimits?.exposure != null
-                updateManualExposureButton()
+                manualExposureButton.isVisible = manualControlLimits != null
+                updateManualControlsButton()
             }
         }
 
@@ -1322,7 +1327,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                     handler.removeMessages(MSG_HIDE_EXPOSURE_SLIDER)
                 }
 
-                updateManualExposureButton()
+                updateManualControlsButton()
             }
         }
 
@@ -1995,109 +2000,237 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         finish()
     }
 
-    private fun showManualExposureDialog() {
-        val limits = viewModel.manualControlLimits.value?.exposure ?: return
-        val sensitivityRange = limits.sensitivity.first.toLong()..limits.sensitivity.last.toLong()
-        val exposureRange = limits.exposureTimeNs
+    private fun showManualControlsDialog() {
+        val limits = viewModel.manualControlLimits.value ?: return
+        val openingState = viewModel.captureRequestState.value ?: return
+        val openingRevision = openingState.revision
+        val openingConfiguration = openingState.configuration
+        val current = viewModel.manualControls.value
+        val hasExposure = limits.exposure != null
+        val hasWhiteBalance = limits.whiteBalances.isNotEmpty()
 
         val content = layoutInflater.inflate(R.layout.dialog_manual_exposure, null, false)
+        val manualExposureGroup =
+            content.findViewById<LinearLayout>(R.id.manualExposureGroup)
+        val manualExposureEnabled =
+            content.findViewById<MaterialSwitch>(R.id.manualExposureEnabled)
         val manualIsoLabel = content.findViewById<TextView>(R.id.manualIsoLabel)
         val manualIso = content.findViewById<Slider>(R.id.manualIso)
         val manualShutterLabel = content.findViewById<TextView>(R.id.manualShutterLabel)
         val manualShutter = content.findViewById<Slider>(R.id.manualShutter)
+        val manualWhiteBalanceGroup =
+            content.findViewById<LinearLayout>(R.id.manualWhiteBalanceGroup)
+        val manualWhiteBalance = content.findViewById<Spinner>(R.id.manualWhiteBalance)
 
-        val current = viewModel.manualControls.value?.exposure
-        var sensitivity = current?.sensitivity ?: ManualControls.midpointOf(
-            sensitivityRange
-        ).toInt().coerceIn(limits.sensitivity)
-        var exposureTimeNs = current?.exposureTimeNs ?: ManualControls.midpointOf(
-            exposureRange
-        )
+        manualExposureGroup.isVisible = hasExposure
+        manualWhiteBalanceGroup.isVisible = hasWhiteBalance
 
-        fun refreshLabels() {
-            val shutterSpeed = formatShutterSpeed(exposureTimeNs)
-            manualIsoLabel.text = resources.getString(
-                R.string.manual_exposure_iso,
-                sensitivity,
-            )
-            manualShutterLabel.text = resources.getString(
-                R.string.manual_exposure_shutter,
-                shutterSpeed,
-            )
-            manualIso.contentDescription = resources.getString(
-                R.string.manual_exposure_iso,
-                sensitivity,
-            )
-            manualShutter.contentDescription = resources.getString(
-                R.string.manual_exposure_shutter,
-                shutterSpeed,
-            )
-        }
+        val combinedCapabilities = hasExposure && hasWhiteBalance
+        manualExposureEnabled.isVisible = combinedCapabilities
+        manualExposureEnabled.isChecked = hasExposure &&
+                (!combinedCapabilities || current?.exposure != null)
 
-        manualIso.value = ManualControls.positionOf(
-            sensitivity.toLong(),
-            sensitivityRange,
-        )
-        manualShutter.value = ManualControls.positionOf(
-            exposureTimeNs,
-            exposureRange,
-        )
+        var draftExposure: ManualControls.Exposure? = null
+        val exposureLimits = limits.exposure
+        if (exposureLimits != null) {
+            val sensitivityRange = exposureLimits.sensitivity.first.toLong()..
+                    exposureLimits.sensitivity.last.toLong()
+            val exposureRange = exposureLimits.exposureTimeNs
+            var sensitivity = current?.exposure?.sensitivity ?: ManualControls.midpointOf(
+                sensitivityRange
+            ).toInt().coerceIn(exposureLimits.sensitivity)
+            var exposureTimeNs = current?.exposure?.exposureTimeNs ?: ManualControls.midpointOf(
+                exposureRange
+            )
+            draftExposure = ManualControls.Exposure(sensitivity, exposureTimeNs)
 
-        manualIso.addOnChangeListener { _, value, _ ->
-            sensitivity = ManualControls.valueAt(
-                value,
+            fun refreshLabels() {
+                val shutterSpeed = formatShutterSpeed(exposureTimeNs)
+                manualIsoLabel.text = resources.getString(
+                    R.string.manual_exposure_iso,
+                    sensitivity,
+                )
+                manualShutterLabel.text = resources.getString(
+                    R.string.manual_exposure_shutter,
+                    shutterSpeed,
+                )
+                manualIso.contentDescription = resources.getString(
+                    R.string.manual_exposure_iso,
+                    sensitivity,
+                )
+                manualShutter.contentDescription = resources.getString(
+                    R.string.manual_exposure_shutter,
+                    shutterSpeed,
+                )
+            }
+
+            fun refreshExposureEnabled() {
+                val enabled = manualExposureEnabled.isChecked
+                manualIso.isEnabled = enabled
+                manualShutter.isEnabled = enabled
+                manualIsoLabel.isEnabled = enabled
+                manualShutterLabel.isEnabled = enabled
+            }
+
+            manualIso.value = ManualControls.positionOf(
+                sensitivity.toLong(),
                 sensitivityRange,
-            ).toInt().coerceIn(limits.sensitivity)
+            )
+            manualShutter.value = ManualControls.positionOf(
+                exposureTimeNs,
+                exposureRange,
+            )
+
+            manualIso.addOnChangeListener { _, value, _ ->
+                sensitivity = ManualControls.valueAt(
+                    value,
+                    sensitivityRange,
+                ).toInt().coerceIn(exposureLimits.sensitivity)
+                draftExposure = ManualControls.Exposure(sensitivity, exposureTimeNs)
+                refreshLabels()
+            }
+            manualShutter.addOnChangeListener { _, value, _ ->
+                exposureTimeNs = ManualControls.valueAt(value, exposureRange)
+                draftExposure = ManualControls.Exposure(sensitivity, exposureTimeNs)
+                refreshLabels()
+            }
+            manualExposureEnabled.setOnCheckedChangeListener { _, _ ->
+                refreshExposureEnabled()
+            }
+
             refreshLabels()
-        }
-        manualShutter.addOnChangeListener { _, value, _ ->
-            exposureTimeNs = ManualControls.valueAt(value, exposureRange)
-            refreshLabels()
+            refreshExposureEnabled()
         }
 
-        refreshLabels()
+        val choices = listOf<WhiteBalance?>(null) + limits.whiteBalances
+        if (hasWhiteBalance) {
+            val adapter = ArrayAdapter(
+                this,
+                android.R.layout.simple_spinner_item,
+                choices.map(::whiteBalanceLabel),
+            ).apply {
+                setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+            }
+            manualWhiteBalance.adapter = adapter
+            manualWhiteBalance.setSelection(
+                choices.indexOf(current?.whiteBalance).coerceAtLeast(0)
+            )
+        }
+
+        fun isStillCurrent(): Boolean {
+            val liveState = viewModel.captureRequestState.value ?: return false
+            return viewModel.cameraState.value == CameraState.IDLE &&
+                    viewModel.captureRequestReady.value &&
+                    liveState.revision == openingRevision &&
+                    liveState.configuration === openingConfiguration
+        }
 
         MaterialAlertDialogBuilder(this)
-            .setTitle(R.string.manual_exposure_title)
+            .setTitle(R.string.manual_controls_title)
             .setView(content)
             .setNeutralButton(R.string.manual_exposure_auto) { _, _ ->
-                viewModel.setManualControls(null)
+                if (isStillCurrent()) {
+                    viewModel.setManualControls(null)
+                }
             }
             .setNegativeButton(android.R.string.cancel, null)
             .setPositiveButton(R.string.manual_exposure_apply) { _, _ ->
-                viewModel.setManualControls(
-                    ManualControls.create(
-                        exposure = ManualControls.Exposure(
-                            sensitivity = sensitivity,
-                            exposureTimeNs = exposureTimeNs,
-                        ),
-                        whiteBalance = viewModel.manualControls.value?.whiteBalance,
+                if (isStillCurrent()) {
+                    val exposure = if (limits.exposure != null &&
+                        (limits.whiteBalances.isEmpty() || manualExposureEnabled.isChecked)
+                    ) {
+                        draftExposure
+                    } else {
+                        null
+                    }
+
+                    val whiteBalance = if (limits.whiteBalances.isEmpty()) {
+                        null
+                    } else {
+                        choices[manualWhiteBalance.selectedItemPosition]
+                    }
+
+                    viewModel.setManualControls(
+                        ManualControls.create(exposure, whiteBalance)
                     )
-                )
+                }
             }
             .show()
     }
 
-    private fun updateManualExposureButton() {
-        val exposure = viewModel.manualControls.value?.exposure
-        if (exposure == null) {
-            manualExposureButton.text = resources.getString(R.string.manual_exposure)
-            manualExposureButton.contentDescription =
-                resources.getString(R.string.manual_exposure_title)
-        } else {
-            val shutterSpeed = formatShutterSpeed(exposure.exposureTimeNs)
-            manualExposureButton.text = resources.getString(
-                R.string.manual_exposure_summary,
-                exposure.sensitivity,
-                shutterSpeed,
-            )
-            manualExposureButton.contentDescription = resources.getString(
-                R.string.manual_exposure_content_description,
-                exposure.sensitivity,
-                shutterSpeed,
-            )
+    private fun updateManualControlsButton() {
+        val limits = viewModel.manualControlLimits.value
+        val manualControls = viewModel.manualControls.value
+        val exposure = manualControls?.exposure
+        val whiteBalance = manualControls?.whiteBalance
+        when {
+            exposure != null && whiteBalance != null -> {
+                val shutterSpeed = formatShutterSpeed(exposure.exposureTimeNs)
+                manualExposureButton.text = resources.getString(
+                    R.string.manual_combined_summary,
+                    exposure.sensitivity,
+                )
+                manualExposureButton.contentDescription = resources.getString(
+                    R.string.manual_combined_content_description,
+                    exposure.sensitivity,
+                    shutterSpeed,
+                    whiteBalanceLabel(whiteBalance),
+                )
+            }
+
+            exposure != null -> {
+                val shutterSpeed = formatShutterSpeed(exposure.exposureTimeNs)
+                manualExposureButton.text = resources.getString(
+                    R.string.manual_exposure_summary,
+                    exposure.sensitivity,
+                    shutterSpeed,
+                )
+                manualExposureButton.contentDescription = resources.getString(
+                    R.string.manual_exposure_content_description,
+                    exposure.sensitivity,
+                    shutterSpeed,
+                )
+            }
+
+            whiteBalance != null -> {
+                manualExposureButton.setText(R.string.manual_white_balance_summary)
+                manualExposureButton.contentDescription = resources.getString(
+                    R.string.manual_white_balance_content_description,
+                    whiteBalanceLabel(whiteBalance),
+                )
+            }
+
+            else -> {
+                manualExposureButton.text = resources.getString(R.string.manual_exposure)
+                manualExposureButton.contentDescription = resources.getString(
+                    when {
+                        limits?.exposure != null &&
+                                limits.whiteBalances.isNotEmpty() ->
+                            R.string.manual_controls_combined_content_description
+
+                        limits?.whiteBalances?.isNotEmpty() == true ->
+                            R.string.manual_controls_white_balance_content_description
+
+                        else -> R.string.manual_controls_exposure_content_description
+                    }
+                )
+            }
         }
     }
+
+    private fun whiteBalanceLabel(whiteBalance: WhiteBalance?): String =
+        getString(
+            when (whiteBalance) {
+                null -> R.string.manual_exposure_auto
+                WhiteBalance.INCANDESCENT -> R.string.white_balance_incandescent
+                WhiteBalance.FLUORESCENT -> R.string.white_balance_fluorescent
+                WhiteBalance.WARM_FLUORESCENT -> R.string.white_balance_warm_fluorescent
+                WhiteBalance.DAYLIGHT -> R.string.white_balance_daylight
+                WhiteBalance.CLOUDY_DAYLIGHT -> R.string.white_balance_cloudy_daylight
+                WhiteBalance.TWILIGHT -> R.string.white_balance_twilight
+                WhiteBalance.SHADE -> R.string.white_balance_shade
+            }
+        )
 
     private fun formatShutterSpeed(exposureTimeNs: Long): String {
         if (exposureTimeNs <= 0L) {

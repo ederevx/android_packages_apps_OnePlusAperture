@@ -45,6 +45,7 @@
     <string name="effect_auto">AUTO</string>
 
     <string name="manual_exposure">Pro</string>
+    <string name="manual_controls_title">Pro controls</string>
     <string name="manual_exposure_title">Manual exposure</string>
     <string name="manual_exposure_iso">ISO %1$d</string>
     <string name="manual_exposure_nanoseconds">%1$d ns</string>
@@ -57,6 +58,21 @@
     <string name="manual_exposure_content_description">Manual exposure, ISO %1$d, shutter speed %2$s</string>
     <string name="manual_exposure_auto">Auto</string>
     <string name="manual_exposure_apply">Apply</string>
+    <string name="manual_white_balance">White balance</string>
+    <string name="white_balance_incandescent">Incandescent</string>
+    <string name="white_balance_fluorescent">Fluorescent</string>
+    <string name="white_balance_warm_fluorescent">Warm fluorescent</string>
+    <string name="white_balance_daylight">Daylight</string>
+    <string name="white_balance_cloudy_daylight">Cloudy</string>
+    <string name="white_balance_twilight">Twilight</string>
+    <string name="white_balance_shade">Shade</string>
+    <string name="manual_white_balance_summary">WB\nOn</string>
+    <string name="manual_white_balance_content_description">White balance, %1$s</string>
+    <string name="manual_combined_summary">ISO %1$d\nWB</string>
+    <string name="manual_combined_content_description">Manual exposure, ISO %1$d, shutter speed %2$s, white balance %3$s</string>
+    <string name="manual_controls_exposure_content_description">Pro controls, manual exposure</string>
+    <string name="manual_controls_white_balance_content_description">Pro controls, white balance</string>
+    <string name="manual_controls_combined_content_description">Pro controls, manual exposure and white balance</string>
     <string name="camera_configuration_error">Couldn\'t configure camera</string>
     <string name="manual_controls_error">Couldn\'t apply manual controls</string>
 
