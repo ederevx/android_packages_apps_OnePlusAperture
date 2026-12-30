@@ -44,6 +44,14 @@
     <string name="effect_face_retouch">FACE RETOUCH</string>
     <string name="effect_auto">AUTO</string>
 
+    <string name="manual_exposure">Pro</string>
+    <string name="manual_exposure_title">Manual exposure</string>
+    <string name="manual_exposure_iso">ISO %1$d</string>
+    <string name="manual_exposure_shutter">Shutter speed: %1$s</string>
+    <string name="manual_exposure_summary">ISO %1$d\n%2$s</string>
+    <string name="manual_exposure_content_description">Manual exposure, ISO %1$d, shutter speed %2$s</string>
+    <string name="manual_exposure_auto">Auto</string>
+    <string name="manual_exposure_apply">Apply</string>
     <string name="camera_configuration_error">Couldn\'t configure camera</string>
     <string name="manual_exposure_error">Couldn\'t apply manual exposure</string>
 

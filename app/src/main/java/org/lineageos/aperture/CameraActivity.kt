@@ -33,6 +33,7 @@ import android.widget.Button
 import android.widget.HorizontalScrollView
 import android.widget.ImageButton
 import android.widget.ImageView
+import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
@@ -73,7 +74,9 @@ import coil3.request.error
 import coil3.request.fallback
 import coil3.size.Scale
 import coil3.video.VideoFrameDecoder
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.snackbar.Snackbar
+import com.google.android.material.slider.Slider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -144,8 +147,9 @@ import org.lineageos.aperture.viewmodels.CameraViewModel
 import java.io.ByteArrayInputStream
 import java.io.FileNotFoundException
 import java.io.InputStream
+import java.util.Locale
 import kotlin.math.abs
-import kotlin.reflect.safeCast
+import kotlin.math.roundToLong
 import androidx.camera.core.CameraState as CameraXCameraState
 
 @androidx.annotation.OptIn(ExperimentalCamera2Interop::class, ExperimentalZeroShutterLag::class)
@@ -172,6 +176,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
     private val lensSelectorLayout by lazy { findViewById<LensSelectorLayout>(R.id.lensSelectorLayout) }
     private val levelerView by lazy { findViewById<LevelerView>(R.id.levelerView) }
     private val mainLayout by lazy { findViewById<ConstraintLayout>(R.id.mainLayout) }
+    private val manualExposureButton by lazy { findViewById<Button>(R.id.manualExposureButton) }
     private val micButton by lazy { findViewById<Button>(R.id.micButton) }
     private val previewBlurView by lazy { findViewById<PreviewBlurView>(R.id.previewBlurView) }
     private val proButton by lazy { findViewById<ImageButton>(R.id.proButton) }
@@ -439,6 +444,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         videoFrameRateButton.setOnClickListener { viewModel.cycleVideoFrameRate() }
         videoDynamicRangeButton.setOnClickListener { viewModel.cycleVideoDynamicRange() }
         effectButton.setOnClickListener { viewModel.cycleExtensionMode() }
+        manualExposureButton.setOnClickListener { showManualExposureDialog() }
         gridButton.setOnClickListener { viewModel.cycleGridMode() }
         timerButton.setOnClickListener { viewModel.toggleTimerMode() }
         micButton.setOnClickListener { viewModel.toggleVideoMicrophoneEnabled() }
@@ -464,12 +470,14 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
             return@setOnTouchListener gestureDetector.onTouchEvent(event)
         }
         viewFinder.setOnClickListener {
-            // Reset exposure level to 0 EV
-            viewModel.setExposureCompensationLevel(0.5f)
+            if (viewModel.manualControls.value == null) {
+                // Reset exposure level to 0 EV
+                viewModel.setExposureCompensationLevel(0.5f)
 
-            exposureLevel.isVisible = true
-            handler.removeMessages(MSG_HIDE_EXPOSURE_SLIDER)
-            handler.sendMessageDelayed(handler.obtainMessage(MSG_HIDE_EXPOSURE_SLIDER), 2000)
+                exposureLevel.isVisible = true
+                handler.removeMessages(MSG_HIDE_EXPOSURE_SLIDER)
+                handler.sendMessageDelayed(handler.obtainMessage(MSG_HIDE_EXPOSURE_SLIDER), 2000)
+            }
 
             secondaryTopBarLayout.slideDown()
         }
@@ -506,10 +514,12 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
 
         // Set expose level callback & text formatter
         exposureLevel.onProgressChangedByUser = {
-            viewModel.setExposureCompensationLevel(it)
+            if (viewModel.manualControls.value == null) {
+                viewModel.setExposureCompensationLevel(it)
 
-            handler.removeMessages(MSG_HIDE_EXPOSURE_SLIDER)
-            handler.sendMessageDelayed(handler.obtainMessage(MSG_HIDE_EXPOSURE_SLIDER), 2000)
+                handler.removeMessages(MSG_HIDE_EXPOSURE_SLIDER)
+                handler.sendMessageDelayed(handler.obtainMessage(MSG_HIDE_EXPOSURE_SLIDER), 2000)
+            }
         }
 
         // Set primary bar button callbacks
@@ -968,7 +978,6 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                 // Update secondary bar buttons
                 timerButton.isEnabled = cameraState == CameraState.IDLE
                 aspectRatioButton.isEnabled = cameraState == CameraState.IDLE
-                effectButton.isEnabled = cameraState == CameraState.IDLE
                 settingsButton.isEnabled = cameraState == CameraState.IDLE
 
                 lensSelectorLayout.setCameraState(cameraState)
@@ -996,28 +1005,11 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                 islandView.setScreenRotation(screenRotation)
 
                 // Rotate secondary top bar buttons
-                ConstraintLayout::class.safeCast(
-                    secondaryTopBarLayout.getChildAt(0)
-                )?.let { layout ->
-                    for (child in layout.children) {
-                        Button::class.safeCast(child)?.let {
-                            it.smoothRotate(compensationValue)
-                            ValueAnimator.ofFloat(
-                                (it.layoutParams as ConstraintLayout.LayoutParams).verticalBias,
-                                when (screenRotation) {
-                                    Rotation.ROTATION_0 -> 0.0f
-                                    Rotation.ROTATION_180 -> 1.0f
-                                    Rotation.ROTATION_90,
-                                    Rotation.ROTATION_270 -> 0.5f
-                                }
-                            ).apply {
-                                addUpdateListener { anim ->
-                                    it.updateLayoutParams<ConstraintLayout.LayoutParams> {
-                                        verticalBias = anim.animatedValue as Float
-                                    }
-                                }
-                            }.start()
-                        }
+                val secondaryTopBarLayoutChild =
+                    secondaryTopBarLayout.getChildAt(0) as? ViewGroup
+                secondaryTopBarLayoutChild?.children?.forEach { child ->
+                    if (child is Button) {
+                        child.smoothRotate(compensationValue)
                     }
                 }
 
@@ -1308,6 +1300,36 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         launch {
             viewModel.isPhotoEffectButtonVisible.collectLatest { isPhotoEffectButtonVisible ->
                 effectButton.isVisible = isPhotoEffectButtonVisible
+            }
+        }
+
+        launch {
+            viewModel.isPhotoEffectButtonEnabled.collectLatest { isPhotoEffectButtonEnabled ->
+                effectButton.isEnabled = isPhotoEffectButtonEnabled
+            }
+        }
+
+        launch {
+            viewModel.manualExposureLimits.collectLatest { manualExposureLimits ->
+                manualExposureButton.isVisible = manualExposureLimits != null
+                updateManualExposureButton()
+            }
+        }
+
+        launch {
+            viewModel.manualControls.collectLatest { manualControls ->
+                if (manualControls != null) {
+                    exposureLevel.isVisible = false
+                    handler.removeMessages(MSG_HIDE_EXPOSURE_SLIDER)
+                }
+
+                updateManualExposureButton()
+            }
+        }
+
+        launch {
+            viewModel.isManualExposureButtonEnabled.collectLatest { isManualExposureButtonEnabled ->
+                manualExposureButton.isEnabled = isManualExposureButtonEnabled
             }
         }
 
@@ -1978,6 +2000,133 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         finish()
     }
 
+    private fun showManualExposureDialog() {
+        val limits = viewModel.manualExposureLimits.value ?: return
+
+        val content = layoutInflater.inflate(R.layout.dialog_manual_exposure, null, false)
+        val manualIsoLabel = content.findViewById<TextView>(R.id.manualIsoLabel)
+        val manualIso = content.findViewById<Slider>(R.id.manualIso)
+        val manualShutterLabel = content.findViewById<TextView>(R.id.manualShutterLabel)
+        val manualShutter = content.findViewById<Slider>(R.id.manualShutter)
+
+        val current = viewModel.manualControls.value
+        var sensitivity = current?.sensitivity ?: ManualControls.midpointOf(
+            limits.sensitivity.first.toLong()..limits.sensitivity.last.toLong()
+        ).toInt().coerceIn(limits.sensitivity)
+        var exposureTimeNs = current?.exposureTimeNs ?: ManualControls.midpointOf(
+            limits.exposureTimeNs
+        )
+
+        fun refreshLabels() {
+            val shutterSpeed = formatShutterSpeed(exposureTimeNs)
+            manualIsoLabel.text = resources.getString(
+                R.string.manual_exposure_iso,
+                sensitivity,
+            )
+            manualShutterLabel.text = resources.getString(
+                R.string.manual_exposure_shutter,
+                shutterSpeed,
+            )
+            manualIso.contentDescription = resources.getString(
+                R.string.manual_exposure_iso,
+                sensitivity,
+            )
+            manualShutter.contentDescription = resources.getString(
+                R.string.manual_exposure_shutter,
+                shutterSpeed,
+            )
+        }
+
+        manualIso.valueFrom = 0f
+        manualIso.valueTo = 1f
+        manualShutter.valueFrom = 0f
+        manualShutter.valueTo = 1f
+        manualIso.value = ManualControls.positionOf(
+            sensitivity.toLong(),
+            limits.sensitivity.first.toLong()..limits.sensitivity.last.toLong(),
+        )
+        manualShutter.value = ManualControls.positionOf(
+            exposureTimeNs,
+            limits.exposureTimeNs,
+        )
+
+        manualIso.addOnChangeListener { _, value, _ ->
+            sensitivity = ManualControls.valueAt(
+                value,
+                limits.sensitivity.first.toLong()..limits.sensitivity.last.toLong(),
+            ).toInt().coerceIn(limits.sensitivity)
+            refreshLabels()
+        }
+        manualShutter.addOnChangeListener { _, value, _ ->
+            exposureTimeNs = ManualControls.valueAt(value, limits.exposureTimeNs)
+            refreshLabels()
+        }
+
+        refreshLabels()
+
+        MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.manual_exposure_title)
+            .setView(content)
+            .setNeutralButton(R.string.manual_exposure_auto) { _, _ ->
+                viewModel.setManualControls(null)
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .setPositiveButton(R.string.manual_exposure_apply) { _, _ ->
+                viewModel.setManualControls(
+                    ManualControls(
+                        sensitivity = sensitivity,
+                        exposureTimeNs = exposureTimeNs,
+                    )
+                )
+            }
+            .show()
+    }
+
+    private fun updateManualExposureButton() {
+        val manualControls = viewModel.manualControls.value
+        if (manualControls == null) {
+            manualExposureButton.text = resources.getString(R.string.manual_exposure)
+            manualExposureButton.contentDescription =
+                resources.getString(R.string.manual_exposure_title)
+        } else {
+            val shutterSpeed = formatShutterSpeed(manualControls.exposureTimeNs)
+            manualExposureButton.text = resources.getString(
+                R.string.manual_exposure_summary,
+                manualControls.sensitivity,
+                shutterSpeed,
+            )
+            manualExposureButton.contentDescription = resources.getString(
+                R.string.manual_exposure_content_description,
+                manualControls.sensitivity,
+                shutterSpeed,
+            )
+        }
+    }
+
+    private fun formatShutterSpeed(exposureTimeNs: Long): String {
+        if (exposureTimeNs <= 0L) {
+            return "${exposureTimeNs} ns"
+        }
+
+        if (exposureTimeNs < NANOSECONDS_PER_SECOND) {
+            val reciprocal = NANOSECONDS_PER_SECOND.toDouble() / exposureTimeNs
+            val rounded = reciprocal.roundToLong()
+            return if (abs(reciprocal - rounded) < 0.01) {
+                "1/${rounded} s"
+            } else {
+                "1/${String.format(Locale.US, "%.1f", reciprocal)} s"
+            }
+        }
+
+        val seconds = exposureTimeNs / NANOSECONDS_PER_SECOND.toDouble()
+        val rounded = seconds.roundToLong()
+        return if (abs(seconds - rounded) < 0.001) {
+            "${rounded} s"
+        } else {
+            String.format(Locale.US, "%.2f s", seconds)
+        }
+    }
+
     private fun openSettings() {
         val intent = Intent(this, SettingsActivity::class.java)
         startActivity(intent)
@@ -2187,6 +2336,8 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         // app expects a photo to be returned inline, rather than providing an output URI.)
         // https://developer.android.com/guide/components/activities/parcelables-and-bundles#sdbp
         private const val SINGLE_CAPTURE_INLINE_MAX_SIDE_LEN_PIXELS = 256
+
+        private const val NANOSECONDS_PER_SECOND = 1_000_000_000L
 
         private val EXPOSURE_LEVEL_FORMATTER = DecimalFormat("+#;-#")
     }

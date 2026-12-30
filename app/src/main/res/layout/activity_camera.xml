@@ -154,6 +154,13 @@
                 android:drawableTop="@drawable/ic_blur_off"
                 android:text="@string/effect_none" />
 
+            <Button
+                android:id="@+id/manualExposureButton"
+                style="@style/Theme.Aperture.Camera.SecondaryTopBarButton"
+                android:drawableTop="@drawable/ic_manual_exposure"
+                android:text="@string/manual_exposure"
+                android:visibility="gone" />
+
             <!-- Video mode specific settings -->
             <Button
                 android:id="@+id/videoQualityButton"

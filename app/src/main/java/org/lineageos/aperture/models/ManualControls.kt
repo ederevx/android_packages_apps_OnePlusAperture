@@ -5,6 +5,9 @@
 
 package org.lineageos.aperture.models
 
+import kotlin.math.exp
+import kotlin.math.ln
+import kotlin.math.roundToLong
 
 data class ManualControls(
     val sensitivity: Int,
@@ -74,6 +77,49 @@ data class ManualControls(
             }
 
             return controls.takeIf { limits.contains(it) }
+        }
+
+        fun midpointOf(range: LongRange): Long {
+            if (range.first == range.last) {
+                return range.first
+            }
+
+            return exp((ln(range.first.toDouble()) + ln(range.last.toDouble())) / 2.0)
+                .roundToLong()
+                .coerceIn(range)
+        }
+
+        fun valueAt(
+            position: Float,
+            range: LongRange,
+        ): Long {
+            if (range.first == range.last) {
+                return range.first
+            }
+
+            val lower = ln(range.first.toDouble())
+            val upper = ln(range.last.toDouble())
+
+            return exp(
+                lower + (upper - lower) * position.coerceIn(0f, 1f)
+            ).roundToLong().coerceIn(range)
+        }
+
+        fun positionOf(
+            value: Long,
+            range: LongRange,
+        ): Float {
+            if (range.first == range.last) {
+                return 0f
+            }
+
+            val lower = ln(range.first.toDouble())
+            val upper = ln(range.last.toDouble())
+
+            return (
+                (ln(value.coerceIn(range).toDouble()) - lower) /
+                        (upper - lower)
+            ).toFloat().coerceIn(0f, 1f)
         }
     }
 }

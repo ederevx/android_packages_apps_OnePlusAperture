@@ -228,6 +228,19 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
         MutableStateFlow<CaptureRequestSession.State<CameraConfiguration, ManualControls>?>(null)
     val captureRequestState = _captureRequestState.asStateFlow()
 
+    val manualExposureLimits = combine(
+        cameraConfiguration,
+        inSingleCaptureMode,
+    ) { configuration, _ ->
+        manualLimits(configuration)
+    }
+        .flowOn(Dispatchers.IO)
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(),
+            initialValue = null,
+        )
+
     /**
      * The current camera.
      */
@@ -451,6 +464,22 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
     ) { cameraState, cameraMode, manualControls ->
         manualControls == null &&
                 (cameraState == CameraState.IDLE || cameraMode == CameraMode.VIDEO)
+    }
+        .flowOn(Dispatchers.IO)
+        .stateIn(
+            viewModelScope,
+            started = SharingStarted.WhileSubscribed(),
+            initialValue = false
+        )
+
+    val isManualExposureButtonEnabled = combine(
+        manualExposureLimits,
+        cameraState,
+        captureRequestReady,
+    ) { manualExposureLimits, cameraState, captureRequestReady ->
+        manualExposureLimits != null &&
+                cameraState == CameraState.IDLE &&
+                captureRequestReady
     }
         .flowOn(Dispatchers.IO)
         .stateIn(
@@ -719,6 +748,19 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
                 photoCaptureMode != ImageCapture.CAPTURE_MODE_ZERO_SHUTTER_LAG &&
                 cameraConfiguration.camera.supportedExtensionModes.size > 1
     }
+
+    val isPhotoEffectButtonEnabled = combine(
+        cameraState,
+        manualControls,
+    ) { cameraState, manualControls ->
+        cameraState == CameraState.IDLE && manualControls == null
+    }
+        .flowOn(Dispatchers.IO)
+        .stateIn(
+            viewModelScope,
+            started = SharingStarted.WhileSubscribed(),
+            initialValue = false,
+        )
 
     // Video
 
