@@ -72,8 +72,15 @@ class Camera private constructor(
     val exposureCompensationRange =
         cameraInfo.exposureState.exposureCompensationRange.toClosedRange<Int>()
 
-    val manualExposureLimits: ManualControls.Limits? =
+    val manualExposureLimits: ManualControls.ExposureLimits? =
         readManualExposureLimits(availableCaptureRequestKeys)
+
+    val supportedWhiteBalances = WhiteBalance.supported(
+        availableModes = camera2CameraInfo.getCameraCharacteristic(
+            CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES
+        ),
+        hasRequestKey = CaptureRequest.CONTROL_AWB_MODE in availableCaptureRequestKeys,
+    )
 
     val intrinsicZoomRatio = cameraInfo.intrinsicZoomRatio
 
@@ -283,7 +290,7 @@ class Camera private constructor(
 
     private fun readManualExposureLimits(
         requestKeys: Set<CaptureRequest.Key<*>>,
-    ): ManualControls.Limits? {
+    ): ManualControls.ExposureLimits? {
         if (cameraFacing != CameraFacing.BACK) {
             return null
         }
@@ -315,7 +322,7 @@ class Camera private constructor(
             CaptureRequest.SENSOR_FRAME_DURATION,
         )
 
-        return ManualControls.Limits.fromCamera(
+        return ManualControls.ExposureLimits.fromCamera(
             isBackFacing = true,
             hasManualSensorCapability =
                 CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR in capabilities,

@@ -209,8 +209,8 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
         },
         onFailure = { failureKind ->
             when (failureKind) {
-                CaptureRequestSession.FailureKind.MANUAL_EXPOSURE ->
-                    emitEvent(Event.ManualExposureError(persistent = false))
+                CaptureRequestSession.FailureKind.MANUAL_CONTROLS ->
+                    emitEvent(Event.ManualControlsError(persistent = false))
 
                 CaptureRequestSession.FailureKind.CAMERA_CONFIGURATION ->
                     emitEvent(Event.CameraConfigurationError)
@@ -228,7 +228,7 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
         MutableStateFlow<CaptureRequestSession.State<CameraConfiguration, ManualControls>?>(null)
     val captureRequestState = _captureRequestState.asStateFlow()
 
-    val manualExposureLimits = combine(
+    val manualControlLimits = combine(
         cameraConfiguration,
         inSingleCaptureMode,
     ) { configuration, _ ->
@@ -472,12 +472,12 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
             initialValue = false
         )
 
-    val isManualExposureButtonEnabled = combine(
-        manualExposureLimits,
+    val isManualControlsButtonEnabled = combine(
+        manualControlLimits,
         cameraState,
         captureRequestReady,
-    ) { manualExposureLimits, cameraState, captureRequestReady ->
-        manualExposureLimits != null &&
+    ) { manualControlLimits, cameraState, captureRequestReady ->
+        manualControlLimits != null &&
                 cameraState == CameraState.IDLE &&
                 captureRequestReady
     }
@@ -1647,7 +1647,7 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
     }
 
     fun setManualControls(controls: ManualControls?): Boolean {
-        if (cameraState.value != CameraState.IDLE) {
+        if (cameraState.value != CameraState.IDLE || !_captureRequestReady.value) {
             return false
         }
 
@@ -1849,7 +1849,23 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
             return null
         }
 
-        return photo.camera.manualExposureLimits
+        if (photo.camera.cameraFacing != CameraFacing.BACK &&
+            photo.camera.cameraFacing != CameraFacing.FRONT
+        ) {
+            return null
+        }
+
+        val exposure = photo.camera.manualExposureLimits
+        val whiteBalances = photo.camera.supportedWhiteBalances
+
+        if (exposure == null && whiteBalances.isEmpty()) {
+            return null
+        }
+
+        return ManualControls.Limits(
+            exposure = exposure,
+            whiteBalances = whiteBalances,
+        )
     }
 
     private fun publishCameraConfiguration(

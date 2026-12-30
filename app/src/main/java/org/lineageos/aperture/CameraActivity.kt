@@ -691,10 +691,10 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                         forceTorchSnackbar.show()
                     }
 
-                    is Event.ManualExposureError -> {
+                    is Event.ManualControlsError -> {
                         Snackbar.make(
                             secondaryBottomBarLayout,
-                            R.string.manual_exposure_error,
+                            R.string.manual_controls_error,
                             when (event.persistent) {
                                 true -> Snackbar.LENGTH_INDEFINITE
                                 false -> Snackbar.LENGTH_LONG
@@ -795,12 +795,11 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                             return@request
                         }
 
-                        val options = buildCaptureRequestOptions(
-                            configuration,
-                            currentState.manualControls,
-                        )
-
                         try {
+                            val options = buildCaptureRequestOptions(
+                                configuration,
+                                currentState.manualControls,
+                            )
                             control.setCaptureRequestOptions(options).await()
 
                             viewModel.onCaptureRequestApplied(currentState.revision)
@@ -1310,8 +1309,8 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         }
 
         launch {
-            viewModel.manualExposureLimits.collectLatest { manualExposureLimits ->
-                manualExposureButton.isVisible = manualExposureLimits != null
+            viewModel.manualControlLimits.collectLatest { manualControlLimits ->
+                manualExposureButton.isVisible = manualControlLimits?.exposure != null
                 updateManualExposureButton()
             }
         }
@@ -1328,8 +1327,8 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         }
 
         launch {
-            viewModel.isManualExposureButtonEnabled.collectLatest { isManualExposureButtonEnabled ->
-                manualExposureButton.isEnabled = isManualExposureButtonEnabled
+            viewModel.isManualControlsButtonEnabled.collectLatest { isManualControlsButtonEnabled ->
+                manualExposureButton.isEnabled = isManualControlsButtonEnabled
             }
         }
 
@@ -1997,7 +1996,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
     }
 
     private fun showManualExposureDialog() {
-        val limits = viewModel.manualExposureLimits.value ?: return
+        val limits = viewModel.manualControlLimits.value?.exposure ?: return
         val sensitivityRange = limits.sensitivity.first.toLong()..limits.sensitivity.last.toLong()
         val exposureRange = limits.exposureTimeNs
 
@@ -2007,7 +2006,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         val manualShutterLabel = content.findViewById<TextView>(R.id.manualShutterLabel)
         val manualShutter = content.findViewById<Slider>(R.id.manualShutter)
 
-        val current = viewModel.manualControls.value
+        val current = viewModel.manualControls.value?.exposure
         var sensitivity = current?.sensitivity ?: ManualControls.midpointOf(
             sensitivityRange
         ).toInt().coerceIn(limits.sensitivity)
@@ -2067,9 +2066,12 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
             .setNegativeButton(android.R.string.cancel, null)
             .setPositiveButton(R.string.manual_exposure_apply) { _, _ ->
                 viewModel.setManualControls(
-                    ManualControls(
-                        sensitivity = sensitivity,
-                        exposureTimeNs = exposureTimeNs,
+                    ManualControls.create(
+                        exposure = ManualControls.Exposure(
+                            sensitivity = sensitivity,
+                            exposureTimeNs = exposureTimeNs,
+                        ),
+                        whiteBalance = viewModel.manualControls.value?.whiteBalance,
                     )
                 )
             }
@@ -2077,21 +2079,21 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
     }
 
     private fun updateManualExposureButton() {
-        val manualControls = viewModel.manualControls.value
-        if (manualControls == null) {
+        val exposure = viewModel.manualControls.value?.exposure
+        if (exposure == null) {
             manualExposureButton.text = resources.getString(R.string.manual_exposure)
             manualExposureButton.contentDescription =
                 resources.getString(R.string.manual_exposure_title)
         } else {
-            val shutterSpeed = formatShutterSpeed(manualControls.exposureTimeNs)
+            val shutterSpeed = formatShutterSpeed(exposure.exposureTimeNs)
             manualExposureButton.text = resources.getString(
                 R.string.manual_exposure_summary,
-                manualControls.sensitivity,
+                exposure.sensitivity,
                 shutterSpeed,
             )
             manualExposureButton.contentDescription = resources.getString(
                 R.string.manual_exposure_content_description,
-                manualControls.sensitivity,
+                exposure.sensitivity,
                 shutterSpeed,
             )
         }

@@ -149,14 +149,17 @@ fun CaptureRequestOptions.Builder.setManualControls(
     controls: ManualControls?,
 ) = setOrClearCaptureRequestOption(
     CaptureRequest.CONTROL_AE_MODE,
-    controls?.let { CameraMetadata.CONTROL_AE_MODE_OFF },
+    controls?.exposure?.let { CameraMetadata.CONTROL_AE_MODE_OFF },
 ).setOrClearCaptureRequestOption(
     CaptureRequest.SENSOR_SENSITIVITY,
-    controls?.sensitivity,
+    controls?.exposure?.sensitivity,
 ).setOrClearCaptureRequestOption(
     CaptureRequest.SENSOR_EXPOSURE_TIME,
-    controls?.exposureTimeNs,
+    controls?.exposure?.exposureTimeNs,
 ).setOrClearCaptureRequestOption(
     CaptureRequest.SENSOR_FRAME_DURATION,
-    controls?.exposureTimeNs,
+    controls?.exposure?.exposureTimeNs,
+).setOrClearCaptureRequestOption(
+    CaptureRequest.CONTROL_AWB_MODE,
+    controls?.whiteBalance?.camera2Mode,
 )

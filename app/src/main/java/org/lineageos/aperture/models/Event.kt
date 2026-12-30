@@ -30,9 +30,9 @@ sealed interface Event {
     data object FlipCameraAnimation : Event
 
     /**
-     * Show a manual exposure request failure.
+     * The session has cleared all overrides and requested automatic settings.
      */
-    data class ManualExposureError(
+    data class ManualControlsError(
         val persistent: Boolean,
     ) : Event
 

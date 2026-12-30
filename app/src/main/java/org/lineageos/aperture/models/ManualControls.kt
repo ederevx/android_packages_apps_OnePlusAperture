@@ -10,18 +10,27 @@ import kotlin.math.ln
 import kotlin.math.roundToLong
 
 data class ManualControls(
-    val sensitivity: Int,
-    val exposureTimeNs: Long,
+    val exposure: Exposure?,
+    val whiteBalance: WhiteBalance?,
 ) {
-    data class Limits(
+    init {
+        require(exposure != null || whiteBalance != null)
+    }
+
+    data class Exposure(
+        val sensitivity: Int,
+        val exposureTimeNs: Long,
+    )
+
+    data class ExposureLimits(
         val sensitivity: IntRange,
         val exposureTimeNs: LongRange,
         val maxFrameDurationNs: Long,
     ) {
-        fun contains(controls: ManualControls): Boolean =
-            controls.sensitivity in sensitivity &&
-                    controls.exposureTimeNs in exposureTimeNs &&
-                    controls.exposureTimeNs <= maxFrameDurationNs
+        fun contains(exposure: Exposure): Boolean =
+            exposure.sensitivity in sensitivity &&
+                    exposure.exposureTimeNs in exposureTimeNs &&
+                    exposure.exposureTimeNs <= maxFrameDurationNs
 
         companion object {
             fun fromCamera(
@@ -32,7 +41,7 @@ data class ManualControls(
                 sensitivityRange: IntRange?,
                 exposureTimeRange: LongRange?,
                 maxFrameDurationNs: Long?,
-            ): Limits? {
+            ): ExposureLimits? {
                 if (!isBackFacing ||
                     !hasManualSensorCapability ||
                     !supportsAeOff ||
@@ -56,7 +65,7 @@ data class ManualControls(
                     return null
                 }
 
-                return Limits(
+                return ExposureLimits(
                     sensitivity = sensitivity,
                     exposureTimeNs = exposure.first..upperExposure,
                     maxFrameDurationNs = maxDuration,
@@ -65,7 +74,28 @@ data class ManualControls(
         }
     }
 
+    data class Limits(
+        val exposure: ExposureLimits?,
+        val whiteBalances: List<WhiteBalance>,
+    ) {
+        fun contains(controls: ManualControls): Boolean =
+            (controls.exposure == null ||
+                    exposure?.contains(controls.exposure) == true) &&
+                    (controls.whiteBalance == null ||
+                            controls.whiteBalance in whiteBalances)
+    }
+
     companion object {
+        fun create(
+            exposure: Exposure?,
+            whiteBalance: WhiteBalance?,
+        ): ManualControls? =
+            if (exposure == null && whiteBalance == null) {
+                null
+            } else {
+                ManualControls(exposure, whiteBalance)
+            }
+
         fun reconcile(
             previousCameraId: String?,
             newCameraId: String,
@@ -76,7 +106,14 @@ data class ManualControls(
                 return null
             }
 
-            return controls.takeIf { limits.contains(it) }
+            return create(
+                exposure = controls.exposure?.takeIf {
+                    limits.exposure?.contains(it) == true
+                },
+                whiteBalance = controls.whiteBalance?.takeIf {
+                    it in limits.whiteBalances
+                },
+            )
         }
 
         fun midpointOf(range: LongRange): Long {

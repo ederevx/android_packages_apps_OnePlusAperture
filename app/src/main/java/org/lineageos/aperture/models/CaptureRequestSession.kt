@@ -21,7 +21,7 @@ class CaptureRequestSession<C : Any, M : Any>(
     )
 
     enum class FailureKind {
-        MANUAL_EXPOSURE,
+        MANUAL_CONTROLS,
         CAMERA_CONFIGURATION,
     }
 
@@ -149,8 +149,8 @@ class CaptureRequestSession<C : Any, M : Any>(
                 configuration = state.configuration,
                 manualControls = null,
             )
-            onFailure(FailureKind.MANUAL_EXPOSURE)
-            FailureKind.MANUAL_EXPOSURE
+            onFailure(FailureKind.MANUAL_CONTROLS)
+            FailureKind.MANUAL_CONTROLS
         } else {
             onFailure(FailureKind.CAMERA_CONFIGURATION)
             FailureKind.CAMERA_CONFIGURATION
