@@ -1908,6 +1908,29 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
             return
         }
 
+        try {
+            viewModel.cameraController.camera2CameraControl
+                ?.clearCaptureRequestOptions()
+                ?.await()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(LOG_TAG, "Unable to clear capture request options for slow motion", e)
+            viewModel.onSlowMotionUnavailable()
+            return
+        }
+
+        val stateAfterClear = viewModel.captureRequestState.value
+        if (stateAfterClear == null ||
+            !viewModel.isCurrentCaptureRequestState(
+                bindingRevision,
+                stateAfterClear,
+                configuration,
+            )
+        ) {
+            return
+        }
+
         screenFlashView.setController(null)
         viewFinder.controller = null
         viewModel.cameraController.unbind()
