@@ -138,8 +138,8 @@ class Camera private constructor(
 
     val supportedVideoQualities =
         videoQualityForDynamicRanges.values.flatten().toSet().associateWith {
-            val minFrameDuration = videoCapabilities.getResolution(it, DynamicRange.SDR)
-                ?.let { size -> minFrameDurationFor(size) }
+            val resolution = videoCapabilities.getResolution(it, DynamicRange.SDR)
+            val minFrameDuration = resolution?.let { size -> minFrameDurationFor(size) }
             val baseFrameRates = VideoFrameRateSupport.filter(
                 supportedVideoFrameRates,
                 minFrameDuration,
@@ -157,7 +157,10 @@ class Camera private constructor(
                 }.toSet(),
                 videoQualityForDynamicRanges.entries.filter { dynamicRangeToQualities ->
                     dynamicRangeToQualities.value.contains(it)
-                }.map { dynamicRangeToQualities -> dynamicRangeToQualities.key }.toSet()
+                }.map { dynamicRangeToQualities -> dynamicRangeToQualities.key }.toSet(),
+                previewAspectRatio = resolution?.let { size ->
+                    PreviewAspectRatio.fromResolution(size.width, size.height)
+                } ?: PreviewAspectRatio.RATIO_16_9,
             )
         }
 

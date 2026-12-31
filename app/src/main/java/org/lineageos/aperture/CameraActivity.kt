@@ -151,6 +151,7 @@ import org.lineageos.aperture.models.MediaType
 import org.lineageos.aperture.models.Permission
 import org.lineageos.aperture.models.PermissionState
 import org.lineageos.aperture.models.PhotoOutputFormat
+import org.lineageos.aperture.models.PreviewAspectRatio
 import org.lineageos.aperture.models.ProDropdownGeometry
 import org.lineageos.aperture.models.Rotation
 import org.lineageos.aperture.models.ThermalStatus
@@ -2408,6 +2409,31 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                 cameraConfiguration.extensionMode
             }) not supported by camera ${cameraConfiguration.camera.cameraId}"
         }
+
+        // Frame the preview exactly like the configuration will be captured
+        val previewAspectRatio = when (cameraConfiguration) {
+            is CameraConfiguration.Photo -> cameraConfiguration.photoAspectRatio
+
+            is CameraConfiguration.Video -> when (
+                cameraConfiguration.camera.supportedVideoQualities[
+                    cameraConfiguration.videoQuality
+                ]?.previewAspectRatio
+            ) {
+                PreviewAspectRatio.RATIO_4_3 -> AspectRatio.RATIO_4_3
+                PreviewAspectRatio.RATIO_16_9, null -> AspectRatio.RATIO_16_9
+            }
+
+            is CameraConfiguration.Qr -> AspectRatio.RATIO_4_3
+        }
+        viewModel.cameraController.previewResolutionSelector =
+            ResolutionSelector.Builder()
+                .setAspectRatioStrategy(
+                    AspectRatioStrategy(
+                        previewAspectRatio,
+                        AspectRatioStrategy.FALLBACK_RULE_AUTO,
+                    )
+                )
+                .build()
 
         // Initialize the use case we want and set its properties
         val cameraUseCases = when (cameraConfiguration) {
