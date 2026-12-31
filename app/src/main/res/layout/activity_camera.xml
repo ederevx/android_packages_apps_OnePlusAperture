@@ -122,7 +122,7 @@
         android:id="@+id/proOptionsButton"
         android:layout_width="48dp"
         android:layout_height="48dp"
-        android:layout_marginTop="12dp"
+        android:layout_marginTop="@dimen/camera_pro_dropdown_margin"
         android:background="@drawable/bg_pro_dropdown_ripple"
         android:contentDescription="@string/pro_options_expand"
                 android:padding="12dp"
