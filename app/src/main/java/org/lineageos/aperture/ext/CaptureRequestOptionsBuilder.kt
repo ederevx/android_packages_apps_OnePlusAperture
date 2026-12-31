@@ -162,4 +162,12 @@ fun CaptureRequestOptions.Builder.setManualControls(
 ).setOrClearCaptureRequestOption(
     CaptureRequest.CONTROL_AWB_MODE,
     controls?.whiteBalance?.camera2Mode,
+).setOrClearCaptureRequestOption(
+    CaptureRequest.CONTROL_AF_MODE,
+    controls?.focusDistance?.let {
+        CameraMetadata.CONTROL_AF_MODE_OFF
+    },
+).setOrClearCaptureRequestOption(
+    CaptureRequest.LENS_FOCUS_DISTANCE,
+    controls?.focusDistance,
 )

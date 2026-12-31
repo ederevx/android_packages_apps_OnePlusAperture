@@ -12,9 +12,18 @@ import kotlin.math.roundToLong
 data class ManualControls(
     val exposure: Exposure?,
     val whiteBalance: WhiteBalance?,
+    val focusDistance: Float? = null,
 ) {
     init {
-        require(exposure != null || whiteBalance != null)
+        require(
+            exposure != null ||
+                    whiteBalance != null ||
+                    focusDistance != null
+        )
+        require(
+            focusDistance == null ||
+                    (focusDistance.isFinite() && focusDistance >= 0f)
+        )
     }
 
     data class Exposure(
@@ -74,26 +83,81 @@ data class ManualControls(
         }
     }
 
+    data class FocusLimits(
+        val maxDiopters: Float,
+    ) {
+        init {
+            require(maxDiopters.isFinite() && maxDiopters > 0f)
+        }
+
+        fun contains(distance: Float): Boolean =
+            distance.isFinite() && distance in 0f..maxDiopters
+
+        fun valueAt(position: Float): Float {
+            require(position.isFinite())
+            return position.coerceIn(0f, 1f) * maxDiopters
+        }
+
+        fun positionOf(distance: Float): Float {
+            require(contains(distance))
+            return distance / maxDiopters
+        }
+
+        companion object {
+            fun fromCamera(
+                isBackFacing: Boolean,
+                hasManualSensorCapability: Boolean,
+                supportsAfOff: Boolean,
+                hasRequiredRequestKeys: Boolean,
+                isCalibrated: Boolean,
+                minimumFocusDistance: Float?,
+            ): FocusLimits? {
+                if (!isBackFacing ||
+                    !hasManualSensorCapability ||
+                    !supportsAfOff ||
+                    !hasRequiredRequestKeys ||
+                    !isCalibrated
+                ) {
+                    return null
+                }
+
+                val distance = minimumFocusDistance ?: return null
+                return if (distance.isFinite() && distance > 0f) {
+                    FocusLimits(distance)
+                } else {
+                    null
+                }
+            }
+        }
+    }
+
     data class Limits(
         val exposure: ExposureLimits?,
         val whiteBalances: List<WhiteBalance>,
+        val focus: FocusLimits? = null,
     ) {
         fun contains(controls: ManualControls): Boolean =
             (controls.exposure == null ||
                     exposure?.contains(controls.exposure) == true) &&
                     (controls.whiteBalance == null ||
-                            controls.whiteBalance in whiteBalances)
+                            controls.whiteBalance in whiteBalances) &&
+                    (controls.focusDistance == null ||
+                            focus?.contains(controls.focusDistance) == true)
     }
 
     companion object {
         fun create(
             exposure: Exposure?,
             whiteBalance: WhiteBalance?,
+            focusDistance: Float? = null,
         ): ManualControls? =
-            if (exposure == null && whiteBalance == null) {
+            if (exposure == null &&
+                whiteBalance == null &&
+                focusDistance == null
+            ) {
                 null
             } else {
-                ManualControls(exposure, whiteBalance)
+                ManualControls(exposure, whiteBalance, focusDistance)
             }
 
         fun reconcile(
@@ -112,6 +176,9 @@ data class ManualControls(
                 },
                 whiteBalance = controls.whiteBalance?.takeIf {
                     it in limits.whiteBalances
+                },
+                focusDistance = controls.focusDistance?.takeIf {
+                    limits.focus?.contains(it) == true
                 },
             )
         }

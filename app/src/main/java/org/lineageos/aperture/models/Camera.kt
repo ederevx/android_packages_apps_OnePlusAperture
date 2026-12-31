@@ -72,8 +72,19 @@ class Camera private constructor(
     val exposureCompensationRange =
         cameraInfo.exposureState.exposureCompensationRange.toClosedRange<Int>()
 
+    private val hasManualSensorCapability =
+        cameraFacing == CameraFacing.BACK &&
+                camera2CameraInfo.getCameraCharacteristic(
+                    CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES
+                )?.contains(
+                    CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR
+                ) == true
+
     val manualExposureLimits: ManualControls.ExposureLimits? =
         readManualExposureLimits(availableCaptureRequestKeys)
+
+    val manualFocusLimits: ManualControls.FocusLimits? =
+        readManualFocusLimits(availableCaptureRequestKeys)
 
     val supportedWhiteBalances = WhiteBalance.supported(
         availableModes = camera2CameraInfo.getCameraCharacteristic(
@@ -295,10 +306,6 @@ class Camera private constructor(
             return null
         }
 
-        val capabilities = camera2CameraInfo.getCameraCharacteristic(
-            CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES
-        ) ?: return null
-
         val aeModes = camera2CameraInfo.getCameraCharacteristic(
             CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES
         ) ?: return null
@@ -324,13 +331,44 @@ class Camera private constructor(
 
         return ManualControls.ExposureLimits.fromCamera(
             isBackFacing = true,
-            hasManualSensorCapability =
-                CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR in capabilities,
+            hasManualSensorCapability = hasManualSensorCapability,
             supportsAeOff = CameraMetadata.CONTROL_AE_MODE_OFF in aeModes,
             hasRequiredRequestKeys = requestKeys.containsAll(requiredKeys),
             sensitivityRange = iso.lower..iso.upper,
             exposureTimeRange = exposure.lower..exposure.upper,
             maxFrameDurationNs = maxDuration,
+        )
+    }
+
+    private fun readManualFocusLimits(
+        requestKeys: Set<CaptureRequest.Key<*>>,
+    ): ManualControls.FocusLimits? {
+        if (cameraFacing != CameraFacing.BACK) {
+            return null
+        }
+
+        val afModes = camera2CameraInfo.getCameraCharacteristic(
+            CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES
+        ) ?: return null
+
+        val calibration = camera2CameraInfo.getCameraCharacteristic(
+            CameraCharacteristics.LENS_INFO_FOCUS_DISTANCE_CALIBRATION
+        )
+
+        val minimumFocusDistance = camera2CameraInfo.getCameraCharacteristic(
+            CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE
+        )
+
+        return ManualControls.FocusLimits.fromCamera(
+            isBackFacing = true,
+            hasManualSensorCapability = hasManualSensorCapability,
+            supportsAfOff = CameraMetadata.CONTROL_AF_MODE_OFF in afModes,
+            hasRequiredRequestKeys =
+                CaptureRequest.CONTROL_AF_MODE in requestKeys &&
+                        CaptureRequest.LENS_FOCUS_DISTANCE in requestKeys,
+            isCalibrated = calibration ==
+                    CameraMetadata.LENS_INFO_FOCUS_DISTANCE_CALIBRATION_CALIBRATED,
+            minimumFocusDistance = minimumFocusDistance,
         )
     }
 

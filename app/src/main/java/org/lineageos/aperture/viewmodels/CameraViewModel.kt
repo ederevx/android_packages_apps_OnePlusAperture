@@ -1857,14 +1857,16 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
 
         val exposure = photo.camera.manualExposureLimits
         val whiteBalances = photo.camera.supportedWhiteBalances
+        val focus = photo.camera.manualFocusLimits
 
-        if (exposure == null && whiteBalances.isEmpty()) {
+        if (exposure == null && whiteBalances.isEmpty() && focus == null) {
             return null
         }
 
         return ManualControls.Limits(
             exposure = exposure,
             whiteBalances = whiteBalances,
+            focus = focus,
         )
     }
 
@@ -1879,7 +1881,23 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
         syncCaptureRequestSession()
     }
 
+    private fun isTapToFocusAvailable(): Boolean {
+        val session = captureRequestSession
+        if (session.manualControls?.focusDistance != null) {
+            return false
+        }
+
+        return session.configuration !is CameraConfiguration.Photo ||
+                session.requestReady
+    }
+
     private fun syncCaptureRequestSession() {
+        val tapToFocusAvailable = isTapToFocusAvailable()
+
+        if (cameraController.isTapToFocusEnabled != tapToFocusAvailable) {
+            cameraController.isTapToFocusEnabled = tapToFocusAvailable
+        }
+
         _manualControls.value = captureRequestSession.manualControls
         _captureRequestReady.value = captureRequestSession.requestReady
         _captureRequestState.value = captureRequestSession.requestState

@@ -84,6 +84,8 @@ import com.google.android.material.slider.Slider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.guava.await
@@ -788,6 +790,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                         return@collectLatest
                     }
 
+                    var wasManualFocusActive = false
                     viewModel.captureRequestState.collectLatest request@{ state ->
                         val currentState = state ?: return@request
 
@@ -801,6 +804,30 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                         }
 
                         try {
+                            val manualFocusActive =
+                                currentState.manualControls?.focusDistance != null
+                            if (manualFocusActive && !wasManualFocusActive) {
+                                wasManualFocusActive = true
+                                try {
+                                    viewModel.cameraController.cameraControl
+                                        ?.cancelFocusAndMetering()
+                                        ?.await()
+                                } catch (e: CancellationException) {
+                                    currentCoroutineContext().ensureActive()
+                                }
+
+                                if (!viewModel.isCurrentCaptureRequestState(
+                                        bindingRevision,
+                                        currentState,
+                                        configuration,
+                                    )
+                                ) {
+                                    return@request
+                                }
+                            } else {
+                                wasManualFocusActive = manualFocusActive
+                            }
+
                             val options = buildCaptureRequestOptions(
                                 configuration,
                                 currentState.manualControls,
@@ -1208,6 +1235,12 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
 
         launch {
             viewModel.tapToFocusInfoState.collectLatest { tapToFocusInfoState ->
+                if (!viewModel.cameraController.isTapToFocusEnabled) {
+                    handler.removeMessages(MSG_HIDE_FOCUS_RING)
+                    viewFinderFocus.isVisible = false
+                    return@collectLatest
+                }
+
                 when (tapToFocusInfoState.focusState) {
                     CameraController.TAP_TO_FOCUS_STARTED -> {
                         viewFinderFocus.x =
@@ -1322,6 +1355,11 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
 
         launch {
             viewModel.manualControls.collectLatest { manualControls ->
+                if (manualControls?.focusDistance != null) {
+                    handler.removeMessages(MSG_HIDE_FOCUS_RING)
+                    viewFinderFocus.isVisible = false
+                }
+
                 if (manualControls != null) {
                     exposureLevel.isVisible = false
                     handler.removeMessages(MSG_HIDE_EXPOSURE_SLIDER)
@@ -2361,7 +2399,9 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
             }
 
             GestureAction.FOCUS -> {
-                if (event?.repeatCount == 0) {
+                if (event?.repeatCount == 0 &&
+                    viewModel.cameraController.isTapToFocusEnabled
+                ) {
                     viewFinderTouchEvent = null
                     viewFinder.performClick()
                 }
