@@ -152,6 +152,7 @@ import org.lineageos.aperture.models.VideoStabilizationMode
 import org.lineageos.aperture.models.WhiteBalance
 import org.lineageos.aperture.ui.dialogs.LocationPermissionsDialog
 import org.lineageos.aperture.ui.dialogs.QrBottomSheetDialog
+import org.lineageos.aperture.ui.views.AdaptiveToolbarRow
 import org.lineageos.aperture.ui.views.CameraModeSelectorLayout
 import org.lineageos.aperture.ui.views.CapturePreviewLayout
 import org.lineageos.aperture.ui.views.CountDownView
@@ -216,9 +217,11 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
     private val proDropdownBackground by lazy { findViewById<View>(R.id.proDropdownBackground) }
     private val proDropdownContainer by lazy { findViewById<FrameLayout>(R.id.proDropdownContainer) }
     private val proOptionsButton by lazy { findViewById<FrameLayout>(R.id.proOptionsButton) }
+    private val proTopBarButtons by lazy { findViewById<AdaptiveToolbarRow>(R.id.proTopBarButtons) }
     private val proTopBarLayout by lazy { findViewById<HorizontalScrollView>(R.id.proTopBarLayout) }
     private val screenFlashView by lazy { findViewById<ScreenFlashView>(R.id.screenFlashView) }
     private val secondaryBottomBarLayout by lazy { findViewById<ConstraintLayout>(R.id.secondaryBottomBarLayout) }
+    private val secondaryTopBarButtons by lazy { findViewById<AdaptiveToolbarRow>(R.id.secondaryTopBarButtons) }
     private val secondaryTopBarLayout by lazy { findViewById<HorizontalScrollView>(R.id.secondaryTopBarLayout) }
     private val settingsButton by lazy { findViewById<Button>(R.id.settingsButton) }
     private val shutterButton by lazy { findViewById<ImageButton>(R.id.shutterButton) }
@@ -1364,24 +1367,8 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                 updateProDropdownPlacement()
 
                 // Rotate secondary top bar buttons
-                secondaryTopBarLayout.getChildAt(0)?.let { child ->
-                    if (child is ViewGroup) {
-                        child.children.forEach { button ->
-                            if (button is Button) {
-                                button.smoothRotate(compensationValue)
-                            }
-                        }
-                    }
-                }
-                proTopBarLayout.getChildAt(0)?.let { child ->
-                    if (child is ViewGroup) {
-                        child.children.forEach { button ->
-                            if (button is Button) {
-                                button.smoothRotate(compensationValue)
-                            }
-                        }
-                    }
-                }
+                secondaryTopBarButtons.setCompensationRotation(compensationValue)
+                proTopBarButtons.setCompensationRotation(compensationValue)
 
                 // Rotate secondary bottom bar buttons
                 proButton.smoothRotate(compensationValue)
