@@ -33,6 +33,7 @@ import android.view.Surface
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.HorizontalScrollView
@@ -141,6 +142,7 @@ import org.lineageos.aperture.models.MediaType
 import org.lineageos.aperture.models.Permission
 import org.lineageos.aperture.models.PermissionState
 import org.lineageos.aperture.models.PhotoOutputFormat
+import org.lineageos.aperture.models.ProDropdownGeometry
 import org.lineageos.aperture.models.Rotation
 import org.lineageos.aperture.models.ThermalStatus
 import org.lineageos.aperture.models.TimerMode
@@ -210,8 +212,10 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
     private val micButton by lazy { findViewById<Button>(R.id.micButton) }
     private val previewBlurView by lazy { findViewById<PreviewBlurView>(R.id.previewBlurView) }
     private val proButton by lazy { findViewById<ImageButton>(R.id.proButton) }
+    private val proChevron by lazy { findViewById<ImageView>(R.id.proChevron) }
+    private val proDropdownBackground by lazy { findViewById<View>(R.id.proDropdownBackground) }
     private val proDropdownContainer by lazy { findViewById<FrameLayout>(R.id.proDropdownContainer) }
-    private val proOptionsButton by lazy { findViewById<ImageButton>(R.id.proOptionsButton) }
+    private val proOptionsButton by lazy { findViewById<FrameLayout>(R.id.proOptionsButton) }
     private val proTopBarLayout by lazy { findViewById<HorizontalScrollView>(R.id.proTopBarLayout) }
     private val screenFlashView by lazy { findViewById<ScreenFlashView>(R.id.screenFlashView) }
     private val secondaryBottomBarLayout by lazy { findViewById<ConstraintLayout>(R.id.secondaryBottomBarLayout) }
@@ -253,6 +257,11 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
     }
 
     private var openOptionsToolbar: OptionsToolbar? = null
+    private var proDropdownProgress = 0f
+    private var proDropdownAnimator: ValueAnimator? = null
+    private var proDropdownRequestGeneration = 0
+    private var pendingProToolbarScroll = false
+    private val proDropdownClip = Rect()
     private var safeInsetTop = 0
     private var safeInsetLeft = 0
     private var safeInsetRight = 0
@@ -547,8 +556,26 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         islandView.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
             updateProDropdownPlacement()
         }
+        islandView.onVisibilityChangedCallback = {
+            updateProDropdownPlacement()
+        }
         proTopBarLayout.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
             updateProDropdownPlacement()
+        }
+        proDropdownBackground.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            renderProDropdown(proDropdownProgress)
+        }
+        proDropdownContainer.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            renderProDropdown(proDropdownProgress)
+        }
+        proOptionsButton.accessibilityDelegate = object : View.AccessibilityDelegate() {
+            override fun onInitializeAccessibilityNodeInfo(
+                host: View,
+                info: AccessibilityNodeInfo,
+            ) {
+                super.onInitializeAccessibilityNodeInfo(host, info)
+                info.className = Button::class.java.name
+            }
         }
 
         // Set secondary top bar button callbacks
@@ -862,8 +889,6 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
 
     override fun onStop() {
         setOpenOptionsToolbar(null, animate = false)
-        proTopBarLayout.animate().cancel()
-        proOptionsButton.animate().cancel()
         if (viewModel.isSlowMotionOwned) {
             viewModel.interruptSlowMotion()
         }
@@ -1314,6 +1339,8 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                     secondaryTopBarLayout.isVisible = false
                     setOpenOptionsToolbar(null, animate = false)
                     proOptionsButton.isVisible = false
+                    proDropdownContainer.visibility = View.GONE
+                    proDropdownBackground.visibility = View.GONE
                     handler.removeMessages(MSG_HIDE_ZOOM_SLIDER)
                     handler.removeMessages(MSG_HIDE_FOCUS_RING)
                     handler.removeMessages(MSG_HIDE_EXPOSURE_SLIDER)
@@ -2552,6 +2579,9 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         proButton.isVisible = mode.isPhoto || mode.isVideo
         proOptionsButton.isVisible = pro
 
+        proDropdownContainer.visibility = if (pro) View.INVISIBLE else View.GONE
+        proDropdownBackground.visibility = if (pro) View.INVISIBLE else View.GONE
+
         aspectRatioButton.isVisible = mode.isPhoto
         videoDynamicRangeButton.isVisible = video
         micButton.isVisible = video
@@ -2566,7 +2596,11 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                 it.isEnabled = false
             }
         }
+        renderProDropdown(0f)
         updateProDropdownPlacement()
+        if (pro) {
+            setOpenOptionsToolbar(OptionsToolbar.PRO, animate = false)
+        }
     }
 
     private fun toggleOptionsToolbar(toolbar: OptionsToolbar) {
@@ -2635,60 +2669,107 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         expanded: Boolean,
         animate: Boolean,
     ) {
-        proTopBarLayout.animate().cancel()
-        proTopBarLayout.clearAnimation()
-        updateProChevron(expanded, animate)
+        proDropdownAnimator?.cancel()
+        proDropdownAnimator = null
+        val generation = ++proDropdownRequestGeneration
+        pendingProToolbarScroll = expanded && !animate
+
+        updateProChevron(expanded)
+
+        val target = if (expanded) 1f else 0f
+
+        if (!animate || !proOptionsButton.isVisible ||
+            proDropdownProgress == target
+        ) {
+            renderProDropdown(target)
+            if (pendingProToolbarScroll) {
+                proTopBarLayout.doOnPreDraw {
+                    if (generation == proDropdownRequestGeneration) {
+                        applyPendingProToolbarScroll()
+                    }
+                }
+            }
+            return
+        }
+
+        if (expanded && proTopBarLayout.height == 0) {
+            proTopBarLayout.doOnPreDraw {
+                if (generation != proDropdownRequestGeneration ||
+                    openOptionsToolbar != OptionsToolbar.PRO ||
+                    !proOptionsButton.isVisible ||
+                    proTopBarLayout.height == 0
+                ) {
+                    return@doOnPreDraw
+                }
+                scrollProToolbarToEnd()
+                animateProDropdownTo(target)
+            }
+            return
+        }
+
+        if (expanded) {
+            scrollProToolbarToEnd()
+        }
+        animateProDropdownTo(target)
+    }
+
+    private fun animateProDropdownTo(target: Float) {
+        proDropdownAnimator?.cancel()
+
+        val remaining = abs(target - proDropdownProgress)
+        if (remaining <= 0f) {
+            renderProDropdown(target)
+            return
+        }
 
         val duration = resources.getInteger(
             android.R.integer.config_shortAnimTime
         ).toLong()
 
-        if (expanded) {
-            proDropdownContainer.isVisible = true
-            if (!animate) {
-                proTopBarLayout.translationY = 0f
-                proTopBarLayout.alpha = 1f
-                scrollProToolbarToEnd()
-                return
+        proDropdownAnimator = ValueAnimator.ofFloat(
+            proDropdownProgress,
+            target,
+        ).apply {
+            this.duration = (duration * remaining).roundToLong().coerceAtLeast(1L)
+            addUpdateListener {
+                renderProDropdown(it.animatedValue as Float)
             }
-
-            proTopBarLayout.alpha = 0f
-            proTopBarLayout.translationY = 0f
-            proTopBarLayout.doOnPreDraw {
-                if (openOptionsToolbar != OptionsToolbar.PRO) {
-                    return@doOnPreDraw
-                }
-                proTopBarLayout.translationY =
-                    -proTopBarLayout.height.toFloat()
-                proTopBarLayout.animate()
-                    .translationY(0f)
-                    .alpha(1f)
-                    .setDuration(duration)
-                    .start()
-                scrollProToolbarToEnd()
-            }
-        } else {
-            if (!animate || !proDropdownContainer.isVisible) {
-                proDropdownContainer.isVisible = false
-                proTopBarLayout.translationY = 0f
-                proTopBarLayout.alpha = 1f
-                return
-            }
-
-            val height = proTopBarLayout.height.coerceAtLeast(1)
-            proTopBarLayout.animate()
-                .translationY(-height.toFloat())
-                .alpha(0f)
-                .setDuration(duration)
-                .withEndAction {
-                    if (openOptionsToolbar != OptionsToolbar.PRO) {
-                        proDropdownContainer.isVisible = false
-                        proTopBarLayout.translationY = 0f
-                        proTopBarLayout.alpha = 1f
-                    }
-                }
-                .start()
+            start()
         }
+    }
+
+    private fun renderProDropdown(progress: Float) {
+        proDropdownProgress = progress.coerceIn(0f, 1f)
+
+        val geometry = ProDropdownGeometry.layout(
+            progress = proDropdownProgress,
+            safeTop = proOptionsButton.paddingTop,
+            rowHeight = proTopBarLayout.height,
+        )
+
+        proOptionsButton.translationY = geometry.triggerTranslationY
+        proChevron.rotation = geometry.chevronRotation
+        proTopBarLayout.translationY = geometry.rowTranslationY
+
+        if (!proOptionsButton.isVisible) {
+            proDropdownContainer.visibility = View.GONE
+            proDropdownBackground.visibility = View.GONE
+            return
+        }
+
+        proDropdownClip.set(
+            0,
+            0,
+            proDropdownBackground.width,
+            geometry.backgroundBottom.coerceIn(0, proDropdownBackground.height),
+        )
+        proDropdownBackground.clipBounds = proDropdownClip
+
+        val visible = proDropdownProgress > 0f
+        proDropdownContainer.visibility =
+            if (visible) View.VISIBLE else View.INVISIBLE
+        proDropdownBackground.visibility =
+            if (visible) View.VISIBLE else View.INVISIBLE
     }
 
     private fun scrollProToolbarToEnd() {
@@ -2701,96 +2782,85 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         proTopBarLayout.scrollTo(if (rtl) 0 else maxScroll, 0)
     }
 
-    private fun updateProChevron(
-        expanded: Boolean,
-        animate: Boolean,
-    ) {
-        val target = if (expanded) 180f else 0f
-        proOptionsButton.animate().cancel()
-
-        if (animate) {
-            proOptionsButton.animate()
-                .rotation(target)
-                .setDuration(
-                    resources.getInteger(android.R.integer.config_shortAnimTime).toLong()
-                )
-                .start()
-        } else {
-            proOptionsButton.rotation = target
+    private fun applyPendingProToolbarScroll() {
+        if (!pendingProToolbarScroll ||
+            openOptionsToolbar != OptionsToolbar.PRO ||
+            !proOptionsButton.isVisible ||
+            proTopBarLayout.width == 0 ||
+            manualButtons.values.none { it.isVisible }
+        ) {
+            return
         }
 
-        proOptionsButton.contentDescription = getString(
+        scrollProToolbarToEnd()
+        pendingProToolbarScroll = false
+    }
+
+    private fun updateProChevron(expanded: Boolean) {
+        val description = getString(
             if (expanded) {
                 R.string.pro_options_collapse
             } else {
                 R.string.pro_options_expand
             }
         )
-        ViewCompat.setStateDescription(
-            proOptionsButton,
-            getString(
-                if (expanded) {
-                    R.string.pro_options_collapse
-                } else {
-                    R.string.pro_options_expand
-                }
-            ),
-        )
+
+        proOptionsButton.contentDescription = description
+        ViewCompat.setStateDescription(proOptionsButton, description)
     }
 
     private fun updateProDropdownPlacement() {
-        val margin = resources.getDimensionPixelSize(R.dimen.camera_pro_dropdown_margin)
-        var top = safeInsetTop + margin
+        if (!proOptionsButton.isVisible || viewFinder.width == 0) {
+            return
+        }
 
-        if (proOptionsButton.isVisible && proOptionsButton.width > 0 &&
-            viewFinder.width > 0
+        val gap = resources.getDimensionPixelSize(
+            R.dimen.camera_pro_dropdown_margin
+        )
+        val size = resources.getDimensionPixelSize(
+            R.dimen.camera_pro_trigger_size
+        )
+
+        val finder = Rect()
+        val islandRect = Rect()
+        var island: ProDropdownGeometry.Bounds? = null
+
+        if (viewFinder.getGlobalVisibleRect(finder) &&
+            islandView.isShown &&
+            islandView.getGlobalVisibleRect(islandRect)
         ) {
-            val viewLocation = IntArray(2)
-            viewFinder.getLocationInWindow(viewLocation)
-
-            val safeWidth = (
-                viewFinder.width - safeInsetLeft - safeInsetRight
-            ).coerceAtLeast(0)
-            val centerX = viewLocation[0] + safeInsetLeft + safeWidth / 2
-            val triggerLeft = centerX - proOptionsButton.width / 2
-            val triggerTop = viewLocation[1] + top
-            val triggerRect = Rect(
-                triggerLeft,
-                triggerTop,
-                triggerLeft + proOptionsButton.width,
-                triggerTop + proOptionsButton.height,
+            island = ProDropdownGeometry.Bounds(
+                left = islandRect.left - finder.left,
+                top = islandRect.top - finder.top,
+                right = islandRect.right - finder.left,
+                bottom = islandRect.bottom - finder.top,
             )
-
-            val islandRect = Rect()
-            if (islandView.isShown && islandView.getGlobalVisibleRect(islandRect)) {
-                if (Rect.intersects(triggerRect, islandRect)) {
-                    top = islandRect.bottom - viewLocation[1] + margin
-                }
-
-                val dropdownHeight = proTopBarLayout.height
-                    .coerceAtLeast(proTopBarLayout.measuredHeight)
-                if (dropdownHeight > 0) {
-                    val dropdownTop = viewLocation[1] + top + proOptionsButton.height
-                    val dropdownRect = Rect(
-                        viewLocation[0] + safeInsetLeft,
-                        dropdownTop,
-                        viewLocation[0] + viewFinder.width - safeInsetRight,
-                        dropdownTop + dropdownHeight,
-                    )
-                    if (Rect.intersects(dropdownRect, islandRect)) {
-                        top = islandRect.bottom - viewLocation[1] + margin
-                    }
-                }
-            }
         }
 
-        if (proOptionsButton.layoutParams is ViewGroup.MarginLayoutParams) {
-            val params = proOptionsButton.layoutParams as ViewGroup.MarginLayoutParams
-            if (params.topMargin != top) {
-                params.topMargin = top
-                proOptionsButton.layoutParams = params
-            }
+        val clearance = ProDropdownGeometry.clearance(
+            safeInsetTop = safeInsetTop,
+            gap = gap,
+            finderWidth = viewFinder.width,
+            safeInsetLeft = safeInsetLeft,
+            safeInsetRight = safeInsetRight,
+            triggerSize = size,
+            rowHeight = proTopBarLayout.height,
+            island = island,
+        )
+
+        if (proOptionsButton.paddingTop != clearance) {
+            proOptionsButton.setPadding(0, clearance, 0, 0)
         }
+
+        val params = proDropdownContainer.layoutParams
+            as ViewGroup.MarginLayoutParams
+
+        if (params.topMargin != clearance) {
+            params.topMargin = clearance
+            proDropdownContainer.layoutParams = params
+        }
+
+        renderProDropdown(proDropdownProgress)
     }
 
     private fun setupManualToolbar() {
@@ -2918,6 +2988,15 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                     } else {
                         focusDistanceLabel(distance)
                     }
+                }
+            }
+        }
+
+        if (pendingProToolbarScroll) {
+            val generation = proDropdownRequestGeneration
+            proTopBarLayout.doOnPreDraw {
+                if (generation == proDropdownRequestGeneration) {
+                    applyPendingProToolbarScroll()
                 }
             }
         }

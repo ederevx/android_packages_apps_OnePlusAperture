@@ -65,6 +65,49 @@
         app:layout_constraintStart_toStartOf="@+id/viewFinder"
         app:layout_constraintTop_toTopOf="@+id/viewFinder" />
 
+    <View
+        android:id="@+id/proDropdownBackground"
+        android:layout_width="0dp"
+        android:layout_height="0dp"
+        android:background="#99000000"
+        android:clickable="false"
+        android:focusable="false"
+        android:importantForAccessibility="no"
+        android:visibility="gone"
+        app:layout_constraintBottom_toBottomOf="@+id/proDropdownContainer"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toTopOf="parent" />
+
+    <FrameLayout
+        android:id="@+id/proOptionsButton"
+        android:layout_width="@dimen/camera_pro_trigger_size"
+        android:layout_height="wrap_content"
+        android:clickable="true"
+        android:contentDescription="@string/pro_options_expand"
+        android:focusable="true"
+        android:visibility="gone"
+        app:layout_constraintEnd_toEndOf="@id/viewFinder"
+        app:layout_constraintStart_toStartOf="@id/viewFinder"
+        app:layout_constraintTop_toTopOf="@id/viewFinder">
+
+        <org.lineageos.aperture.ui.views.ProChevronView
+            android:id="@+id/proChevron"
+            android:layout_width="@dimen/camera_pro_trigger_size"
+            android:layout_height="@dimen/camera_pro_trigger_size"
+            android:layout_gravity="bottom|center_horizontal"
+            android:background="@drawable/bg_pro_dropdown_ripple"
+            android:clickable="false"
+            android:duplicateParentState="true"
+            android:focusable="false"
+            android:importantForAccessibility="no"
+            android:padding="@dimen/camera_pro_trigger_padding"
+            android:scaleType="center"
+            app:srcCompat="@drawable/ic_expand_more"
+            app:tint="@android:color/white" />
+
+    </FrameLayout>
+
     <org.lineageos.aperture.ui.views.IslandView
         android:id="@+id/islandView"
         android:layout_width="wrap_content"
@@ -117,23 +160,6 @@
         app:trackColorGradientCenter="#636363"
         app:trackColorGradientEnd="#242424"
         app:trackColorGradientStart="#8d9299" />
-
-    <ImageButton
-        android:id="@+id/proOptionsButton"
-        android:layout_width="48dp"
-        android:layout_height="48dp"
-        android:layout_marginTop="@dimen/camera_pro_dropdown_margin"
-        android:background="@drawable/bg_pro_dropdown_ripple"
-        android:contentDescription="@string/pro_options_expand"
-                android:padding="12dp"
-        android:scaleType="center"
-        android:visibility="gone"
-        app:layout_constraintEnd_toEndOf="@id/viewFinder"
-        app:layout_constraintHorizontal_bias="0.5"
-        app:layout_constraintStart_toStartOf="@id/viewFinder"
-        app:layout_constraintTop_toTopOf="@id/viewFinder"
-        app:srcCompat="@drawable/ic_expand_more"
-        app:tint="@android:color/white" />
 
     <HorizontalScrollView
         android:id="@+id/secondaryTopBarLayout"
@@ -234,16 +260,17 @@
         android:layout_height="wrap_content"
         android:clipChildren="true"
         android:clipToPadding="true"
+        android:clickable="false"
+        android:focusable="false"
         android:visibility="gone"
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintStart_toStartOf="parent"
-        app:layout_constraintTop_toBottomOf="@id/proOptionsButton">
+        app:layout_constraintTop_toTopOf="@id/viewFinder">
 
         <HorizontalScrollView
             android:id="@+id/proTopBarLayout"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:background="#99000000"
             android:fillViewport="true"
             android:scrollbars="none">
 
