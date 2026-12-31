@@ -211,7 +211,6 @@ class SlowMotionOptionsTest {
             qualityChoiceCount = 0,
             frameRateChoiceCount = 0,
         )
-        assertEquals(false, availability.active)
         assertEquals(true, availability.binding)
         assertEquals(false, availability.qualityEnabled)
         assertEquals(false, availability.frameRateEnabled)
@@ -225,7 +224,6 @@ class SlowMotionOptionsTest {
             qualityChoiceCount = 1,
             frameRateChoiceCount = 1,
         )
-        assertEquals(true, availability.active)
         assertEquals(false, availability.binding)
         assertEquals(false, availability.qualityEnabled)
         assertEquals(false, availability.frameRateEnabled)

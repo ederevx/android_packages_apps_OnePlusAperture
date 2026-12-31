@@ -138,6 +138,7 @@ import org.lineageos.aperture.models.GridMode
 import org.lineageos.aperture.models.HardwareKey
 import org.lineageos.aperture.models.ManualControlPresets
 import org.lineageos.aperture.models.ManualControls
+import org.lineageos.aperture.models.PreparedModeCatalog
 import org.lineageos.aperture.models.MediaType
 import org.lineageos.aperture.models.Permission
 import org.lineageos.aperture.models.PermissionState
@@ -152,6 +153,7 @@ import org.lineageos.aperture.models.VideoStabilizationMode
 import org.lineageos.aperture.models.WhiteBalance
 import org.lineageos.aperture.ui.dialogs.LocationPermissionsDialog
 import org.lineageos.aperture.ui.dialogs.QrBottomSheetDialog
+import org.lineageos.aperture.ui.views.AdaptiveToolbarRow
 import org.lineageos.aperture.ui.views.CameraModeSelectorLayout
 import org.lineageos.aperture.ui.views.CapturePreviewLayout
 import org.lineageos.aperture.ui.views.CountDownView
@@ -209,6 +211,9 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
             ManualControlPresets.Parameter.FOCUS to findViewById<Button>(R.id.manualFocusButton),
         )
     }
+    private val modeToolbarSpecs by lazy {
+        PreparedModeCatalog.snapshot(CameraMode.entries)
+    }
     private val micButton by lazy { findViewById<Button>(R.id.micButton) }
     private val previewBlurView by lazy { findViewById<PreviewBlurView>(R.id.previewBlurView) }
     private val proButton by lazy { findViewById<ImageButton>(R.id.proButton) }
@@ -216,9 +221,11 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
     private val proDropdownBackground by lazy { findViewById<View>(R.id.proDropdownBackground) }
     private val proDropdownContainer by lazy { findViewById<FrameLayout>(R.id.proDropdownContainer) }
     private val proOptionsButton by lazy { findViewById<FrameLayout>(R.id.proOptionsButton) }
+    private val proTopBarButtons by lazy { findViewById<AdaptiveToolbarRow>(R.id.proTopBarButtons) }
     private val proTopBarLayout by lazy { findViewById<HorizontalScrollView>(R.id.proTopBarLayout) }
     private val screenFlashView by lazy { findViewById<ScreenFlashView>(R.id.screenFlashView) }
     private val secondaryBottomBarLayout by lazy { findViewById<ConstraintLayout>(R.id.secondaryBottomBarLayout) }
+    private val secondaryTopBarButtons by lazy { findViewById<AdaptiveToolbarRow>(R.id.secondaryTopBarButtons) }
     private val secondaryTopBarLayout by lazy { findViewById<HorizontalScrollView>(R.id.secondaryTopBarLayout) }
     private val settingsButton by lazy { findViewById<Button>(R.id.settingsButton) }
     private val shutterButton by lazy { findViewById<ImageButton>(R.id.shutterButton) }
@@ -1122,13 +1129,10 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
 
                 // Update secondary bottom bar buttons
                 val slowMotion = cameraMode == CameraMode.SLOW_MOTION
-                lensSelectorLayout.isVisible = !slowMotion
-                lensSelectorLayout.isInvisible = slowMotion
                 googleLensButton.isVisible = cameraMode == CameraMode.QR && isGoogleLensAvailable
 
                 // Update primary bar buttons
                 shutterButton.isInvisible = cameraMode == CameraMode.QR
-                flipCameraButton.isInvisible = slowMotion
 
                 // Update camera mode selector
                 cameraModeSelectorLayout.isVisible = true
@@ -1364,24 +1368,8 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                 updateProDropdownPlacement()
 
                 // Rotate secondary top bar buttons
-                secondaryTopBarLayout.getChildAt(0)?.let { child ->
-                    if (child is ViewGroup) {
-                        child.children.forEach { button ->
-                            if (button is Button) {
-                                button.smoothRotate(compensationValue)
-                            }
-                        }
-                    }
-                }
-                proTopBarLayout.getChildAt(0)?.let { child ->
-                    if (child is ViewGroup) {
-                        child.children.forEach { button ->
-                            if (button is Button) {
-                                button.smoothRotate(compensationValue)
-                            }
-                        }
-                    }
-                }
+                secondaryTopBarButtons.setCompensationRotation(compensationValue)
+                proTopBarButtons.setCompensationRotation(compensationValue)
 
                 // Rotate secondary bottom bar buttons
                 proButton.smoothRotate(compensationValue)
@@ -1483,11 +1471,16 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         }
 
         launch {
-            viewModel.timerMode.collectLatest { timerMode ->
+            combine(
+                viewModel.timerMode,
+                viewModel.cameraMode,
+            ) { timerMode, mode ->
+                if (mode == CameraMode.SLOW_MOTION) TimerMode.OFF else timerMode
+            }.collectLatest { effectiveTimer ->
                 // Update secondary bar buttons
                 timerButton.setCompoundDrawablesWithIntrinsicBounds(
                     0,
-                    when (timerMode) {
+                    when (effectiveTimer) {
                         TimerMode.OFF -> R.drawable.ic_timer_off
                         TimerMode.ON_3S -> R.drawable.ic_timer_3_alt_1
                         TimerMode.ON_10S -> R.drawable.ic_timer_10_alt_1
@@ -1496,7 +1489,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                     0
                 )
                 timerButton.setText(
-                    when (timerMode) {
+                    when (effectiveTimer) {
                         TimerMode.OFF -> R.string.timer_off
                         TimerMode.ON_3S -> R.string.timer_3
                         TimerMode.ON_10S -> R.string.timer_10
@@ -1736,30 +1729,46 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         }
 
         launch {
-            viewModel.videoToolbarState.collectLatest { state ->
+            combine(
+                viewModel.videoToolbarState,
+                viewModel.cameraMode,
+            ) { state, mode -> state to mode }.collectLatest { (state, mode) ->
+                val videoVisible = mode.isVideo
+                videoQualityButton.isVisible = videoVisible
+                videoFrameRateButton.isVisible = videoVisible
+                if (!videoVisible) {
+                    videoQualityButton.isEnabled = false
+                    videoFrameRateButton.isEnabled = false
+                    return@collectLatest
+                }
                 if (state.quality != null) {
                     updateVideoQualityButton(state.quality)
-                    videoQualityButton.isVisible = true
-                    videoFrameRateButton.isVisible = true
-                    videoFrameRateButton.text = state.frameRate?.let {
-                        resources.getString(R.string.video_framerate_value, it)
-                    } ?: resources.getString(R.string.video_framerate_auto)
                 } else {
-                    videoQualityButton.isVisible = false
-                    videoFrameRateButton.isVisible = false
-                    videoFrameRateButton.text = if (state.binding) {
-                        ""
-                    } else {
-                        resources.getString(R.string.video_framerate_auto)
-                    }
+                    videoQualityButton.setCompoundDrawablesWithIntrinsicBounds(
+                        0,
+                        R.drawable.ic_hd,
+                        0,
+                        0,
+                    )
+                    videoQualityButton.setText(R.string.video_quality_loading)
                 }
+                videoFrameRateButton.text = state.frameRate?.let {
+                    resources.getString(R.string.video_framerate_value, it)
+                } ?: resources.getString(
+                    if (state.binding) R.string.video_fps_loading else R.string.video_framerate_auto
+                )
                 videoQualityButton.isEnabled = state.qualityEnabled
                 videoFrameRateButton.isEnabled = state.frameRateEnabled
             }
         }
 
         launch {
-            viewModel.videoDynamicRange.collectLatest { videoDynamicRange ->
+            combine(
+                viewModel.videoDynamicRange,
+                viewModel.cameraMode,
+            ) { dynamicRange, mode ->
+                if (mode == CameraMode.SLOW_MOTION) VideoDynamicRange.SDR else dynamicRange
+            }.collectLatest { videoDynamicRange ->
                 // Update secondary bar buttons
                 videoDynamicRangeButton.setCompoundDrawablesWithIntrinsicBounds(
                     0,
@@ -1794,7 +1803,12 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         }
 
         launch {
-            viewModel.videoMicMode.collectLatest { videoMicMode ->
+            combine(
+                viewModel.videoMicMode,
+                viewModel.cameraMode,
+            ) { micMode, mode ->
+                mode != CameraMode.SLOW_MOTION && micMode
+            }.collectLatest { videoMicMode ->
                 micButton.setCompoundDrawablesWithIntrinsicBounds(
                     0,
                     when (videoMicMode) {
@@ -1880,7 +1894,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                 viewModel.canFlipCamera,
                 viewModel.cameraMode,
             ) { canFlipCamera, cameraMode ->
-                canFlipCamera && cameraMode != CameraMode.SLOW_MOTION
+                canFlipCamera && modeToolbarSpecs.getValue(cameraMode).showFlipCamera
             }.collectLatest { canFlipCamera ->
                 flipCameraButton.isInvisible = !canFlipCamera
             }
@@ -2571,24 +2585,24 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         secondaryTopBarLayout.clearAnimation()
         secondaryTopBarLayout.isVisible = false
 
-        val pro = mode == CameraMode.PRO
-        val video = mode == CameraMode.VIDEO
-        val slowMotion = mode == CameraMode.SLOW_MOTION
-        val common = mode.isPhoto || video
+        val spec = modeToolbarSpecs.getValue(mode)
+        val pro = spec.showProOptions
 
-        proButton.isVisible = mode.isPhoto || mode.isVideo
+        proButton.isVisible = spec.showPhotoOptions
         proOptionsButton.isVisible = pro
+        lensSelectorLayout.isVisible = spec.showLensSelector
+        flipCameraButton.isVisible = spec.showFlipCamera
 
         proDropdownContainer.visibility = if (pro) View.INVISIBLE else View.GONE
         proDropdownBackground.visibility = if (pro) View.INVISIBLE else View.GONE
 
-        aspectRatioButton.isVisible = mode.isPhoto
-        videoDynamicRangeButton.isVisible = video
-        micButton.isVisible = video
+        aspectRatioButton.isVisible = spec.showAspectRatio
+        videoDynamicRangeButton.isVisible = spec.showVideoControls
+        micButton.isVisible = spec.showVideoControls
 
-        timerButton.isVisible = common
-        gridButton.isVisible = common || slowMotion
-        settingsButton.isVisible = common || slowMotion
+        timerButton.isVisible = spec.showTimer
+        gridButton.isVisible = spec.showGrid
+        settingsButton.isVisible = spec.showSettings
 
         if (!pro) {
             manualButtons.values.forEach {
@@ -2759,7 +2773,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
 
         proDropdownClip.set(
             0,
-            0,
+            geometry.backgroundTop,
             proDropdownBackground.width,
             geometry.backgroundBottom.coerceIn(0, proDropdownBackground.height),
         )

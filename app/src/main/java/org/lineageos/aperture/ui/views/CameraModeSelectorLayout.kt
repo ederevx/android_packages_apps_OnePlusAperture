@@ -66,7 +66,6 @@ class CameraModeSelectorLayout @JvmOverloads constructor(
     }
 
     private data class ModeGeometry(
-        val mode: CameraMode,
         val button: MaterialButton,
         val centerX: Float,
     )
@@ -219,15 +218,13 @@ class CameraModeSelectorLayout @JvmOverloads constructor(
         if (newModes == availableModes) {
             return
         }
-        if (newModes != availableModes) {
-            if (requestedCameraMode != null && requestedCameraMode !in newModes) {
-                requestedCameraMode = null
-            }
-            if (userScrolling) {
-                userScrolling = false
-                cameraModeScrollView.cancelUserScroll()
-                cancelGeometryUpdate()
-            }
+        if (requestedCameraMode != null && requestedCameraMode !in newModes) {
+            requestedCameraMode = null
+        }
+        if (userScrolling) {
+            userScrolling = false
+            cameraModeScrollView.cancelUserScroll()
+            cancelGeometryUpdate()
         }
         availableModes = newModes
         updateButtonVisibility()
@@ -328,7 +325,6 @@ class CameraModeSelectorLayout @JvmOverloads constructor(
             }
             .map { (mode, button) ->
                 ModeGeometry(
-                    mode = mode,
                     button = button,
                     centerX = row.left + button.left + button.width / 2f,
                 )
