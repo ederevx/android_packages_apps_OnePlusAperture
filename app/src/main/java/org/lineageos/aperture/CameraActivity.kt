@@ -1885,7 +1885,29 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
             return
         }
 
-        viewModel.cameraController.enableTorch(false)
+        if (viewModel.cameraController.flashMode == FlashMode.TORCH) {
+            try {
+                viewModel.cameraController.enableTorch(false).await()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(LOG_TAG, "Unable to disable torch for slow motion", e)
+                viewModel.onSlowMotionUnavailable()
+                return
+            }
+        }
+
+        val stateAfterTorch = viewModel.captureRequestState.value
+        if (stateAfterTorch == null ||
+            !viewModel.isCurrentCaptureRequestState(
+                bindingRevision,
+                stateAfterTorch,
+                configuration,
+            )
+        ) {
+            return
+        }
+
         screenFlashView.setController(null)
         viewFinder.controller = null
         viewModel.cameraController.unbind()
