@@ -102,6 +102,7 @@ import org.lineageos.aperture.models.NoiseReductionMode
 import org.lineageos.aperture.models.PhotoOutputFormat
 import org.lineageos.aperture.models.Rotation
 import org.lineageos.aperture.models.ShadingMode
+import org.lineageos.aperture.models.SlowMotionOptions
 import org.lineageos.aperture.models.SlowMotionProfile
 import org.lineageos.aperture.models.ThermalStatus
 import org.lineageos.aperture.models.TimerMode
@@ -161,6 +162,13 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
 
     private val _slowMotionProfile = MutableStateFlow<SlowMotionProfile?>(null)
     val slowMotionProfile = _slowMotionProfile.asStateFlow()
+
+    private val _slowMotionBindingRevision = MutableStateFlow<Long?>(null)
+    private var slowMotionBindingRevision: Long?
+        get() = _slowMotionBindingRevision.value
+        set(value) {
+            _slowMotionBindingRevision.value = value
+        }
 
     private val videoRecordingIsSlowMotion = MutableStateFlow(false)
     private val isStoppingVideoRecording = MutableStateFlow(false)
@@ -274,6 +282,21 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
     private val _captureRequestState =
         MutableStateFlow<CaptureRequestSession.State<CameraConfiguration, ManualControls>?>(null)
     val captureRequestState = _captureRequestState.asStateFlow()
+
+    private val currentSlowMotionSessionFlow = combine(
+        cameraConfiguration,
+        _slowMotionSession,
+        _slowMotionBindingRevision,
+        captureRequestState,
+    ) { configuration, session, revision, requestState ->
+        matchingSlowMotionSession(configuration, session, revision, requestState)
+    }
+        .flowOn(Dispatchers.IO)
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(),
+            initialValue = null,
+        )
 
     val manualControlLimits = combine(
         cameraConfiguration,
@@ -788,9 +811,9 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
         cameraMode,
         cameraState,
         captureRequestReady,
-        slowMotionProfile,
+        currentSlowMotionSessionFlow,
         isStoppingVideoRecording,
-    ) { cameraMode, cameraState, captureRequestReady, slowMotionProfile, isStopping ->
+    ) { cameraMode, cameraState, captureRequestReady, slowMotionSession, isStopping ->
         when (cameraState) {
             CameraState.IDLE -> when (cameraMode) {
                 CameraMode.PHOTO,
@@ -799,7 +822,7 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
                 CameraMode.VIDEO -> true
 
                 CameraMode.SLOW_MOTION ->
-                    slowMotionProfile != null && !isStopping
+                    slowMotionSession != null && !isStopping
 
                 CameraMode.QR -> false
             }
@@ -907,81 +930,115 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
 
     // Video
 
-    /**
-     * Video quality.
-     */
-    @OptIn(ExperimentalCoroutinesApi::class)
-    val videoQuality = cameraConfiguration
-        .mapLatest { cameraConfiguration ->
-            when (cameraConfiguration) {
-                is CameraConfiguration.Video -> cameraConfiguration.videoQuality
-                else -> preferencesRepository.videoQuality.value
-            }
-        }
-        .flowOn(Dispatchers.IO)
-        .stateIn(
-            scope = viewModelScope,
-            started = SharingStarted.WhileSubscribed(),
-            initialValue = preferencesRepository.videoQuality.value,
-        )
+    data class VideoToolbarState(
+        val quality: Quality?,
+        val frameRate: Int?,
+        val qualityEnabled: Boolean,
+        val frameRateEnabled: Boolean,
+        val binding: Boolean = false,
+    )
 
-    val isVideoQualityButtonEnabled = combine(
-        camera,
-        cameraState,
-        isSlowMotionActive,
-    ) { camera, cameraState, isSlowMotionActive ->
-        !isSlowMotionActive &&
-                cameraState == CameraState.IDLE &&
-                camera.supportedVideoQualities.size > 1
+    private data class VideoToolbarSnapshot(
+        val configuration: CameraConfiguration?,
+        val cameraState: CameraState,
+        val session: SlowMotionSession?,
+        val bindingRevision: Long?,
+        val requestState: CaptureRequestSession.State<CameraConfiguration, ManualControls>?,
+    )
+
+    val videoToolbarState = combine(
+        combine(
+            cameraConfiguration,
+            cameraState,
+            _slowMotionSession,
+            _slowMotionBindingRevision,
+            captureRequestState,
+        ) { configuration, state, session, revision, requestState ->
+            VideoToolbarSnapshot(configuration, state, session, revision, requestState)
+        },
+        videoRecordingIsSlowMotion,
+        isStoppingVideoRecording,
+    ) { snapshot, recordingSlowMotion, stopping ->
+        val configuration = snapshot.configuration
+        if (configuration !is CameraConfiguration.Video) {
+            return@combine VideoToolbarState(null, null, false, false)
+        }
+
+        val editable = snapshot.cameraState == CameraState.IDLE &&
+            !recordingSlowMotion && !stopping
+
+        if (configuration.cameraMode == CameraMode.SLOW_MOTION) {
+            val active = matchingSlowMotionSession(
+                configuration,
+                snapshot.session,
+                snapshot.bindingRevision,
+                snapshot.requestState,
+            )
+            if (active == null) {
+                val availability = SlowMotionOptions.toolbarAvailability(
+                    activeSession = false,
+                    editable = editable,
+                    qualityChoiceCount = 0,
+                    frameRateChoiceCount = 0,
+                )
+                return@combine VideoToolbarState(
+                    quality = null,
+                    frameRate = null,
+                    qualityEnabled = availability.qualityEnabled,
+                    frameRateEnabled = availability.frameRateEnabled,
+                    binding = availability.binding,
+                )
+            }
+
+            val profile = active.profile
+            val profiles = active.supportedProfiles
+            val qualityChoices = profiles
+                .filter { it.frameRateRange == profile.frameRateRange }
+                .distinctBy { it.quality }
+            val frameRateChoices = profiles
+                .filter {
+                    it.quality == profile.quality &&
+                        it.size == profile.size
+                }
+                .distinctBy { it.captureFrameRate }
+            val availability = SlowMotionOptions.toolbarAvailability(
+                activeSession = true,
+                editable = editable,
+                qualityChoiceCount = qualityChoices.size,
+                frameRateChoiceCount = frameRateChoices.size,
+            )
+
+            return@combine VideoToolbarState(
+                quality = profile.quality,
+                frameRate = profile.captureFrameRate,
+                qualityEnabled = availability.qualityEnabled,
+                frameRateEnabled = availability.frameRateEnabled,
+                binding = availability.binding,
+            )
+        }
+
+        val qualityInfo = configuration.camera.supportedVideoQualities[
+            configuration.videoQuality
+        ]
+        VideoToolbarState(
+            quality = configuration.videoQuality,
+            frameRate = configuration.videoFrameRate?.value,
+            qualityEnabled = editable &&
+                configuration.camera.supportedVideoQualities.size > 1,
+            frameRateEnabled = editable && qualityInfo != null &&
+                qualityInfo.supportedFrameRates.size > 1,
+        )
     }
         .flowOn(Dispatchers.IO)
         .stateIn(
             scope = viewModelScope,
             started = SharingStarted.WhileSubscribed(),
-            initialValue = false,
-        )
-
-    /**
-     * Video frame rate.
-     */
-    @OptIn(ExperimentalCoroutinesApi::class)
-    val videoFrameRate = cameraConfiguration
-        .mapLatest { cameraConfiguration ->
-            when (cameraConfiguration) {
-                is CameraConfiguration.Video -> cameraConfiguration.videoFrameRate
-                else -> preferencesRepository.videoFrameRate.value
-            }
-        }
-        .flowOn(Dispatchers.IO)
-        .stateIn(
-            scope = viewModelScope,
-            started = SharingStarted.WhileSubscribed(),
-            initialValue = preferencesRepository.videoFrameRate.value,
-        )
-
-    val isVideoFrameRateButtonEnabled = combine(
-        cameraConfiguration,
-        cameraState,
-        isSlowMotionActive,
-    ) { cameraConfiguration, cameraState, isSlowMotionActive ->
-        !isSlowMotionActive &&
-                cameraState == CameraState.IDLE && when (cameraConfiguration) {
-            is CameraConfiguration.Video -> {
-                val videoQualityInfo = cameraConfiguration.camera.supportedVideoQualities[
-                    cameraConfiguration.videoQuality
-                ] ?: error("Video quality not supported")
-
-                videoQualityInfo.supportedFrameRates.size > 1
-            }
-
-            else -> false
-        }
-    }
-        .flowOn(Dispatchers.IO)
-        .stateIn(
-            scope = viewModelScope,
-            started = SharingStarted.WhileSubscribed(),
-            initialValue = false,
+            initialValue = VideoToolbarState(
+                quality = null,
+                frameRate = null,
+                qualityEnabled = false,
+                frameRateEnabled = false,
+            ),
         )
 
     /**
@@ -1315,6 +1372,7 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
         cancelPendingVideoStart()
         stopVideoRecording()
         slowMotionSession = null
+        slowMotionBindingRevision = null
         _slowMotionProfile.value = null
         cameraController.unbind()
 
@@ -1574,7 +1632,7 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
         }
 
         val activeSlowMotionSession = if (configuration.cameraMode == CameraMode.SLOW_MOTION) {
-            slowMotionSession ?: run {
+            currentSlowMotionSession() ?: run {
                 emitEvent(Event.SlowMotionError)
                 return
             }
@@ -1619,7 +1677,7 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
                     return@launch
                 }
                 if (activeSlowMotionSession != null &&
-                    activeSlowMotionSession !== slowMotionSession
+                    activeSlowMotionSession !== currentSlowMotionSession()
                 ) {
                     return@launch
                 }
@@ -1972,6 +2030,51 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
         }
     }
 
+    private fun matchingSlowMotionSession(
+        configuration: CameraConfiguration?,
+        session: SlowMotionSession?,
+        revision: Long?,
+        requestState: CaptureRequestSession.State<CameraConfiguration, ManualControls>?,
+    ): SlowMotionSession? {
+        if (session == null || revision == null) {
+            return null
+        }
+        if (configuration !is CameraConfiguration.Video ||
+            configuration.cameraMode != CameraMode.SLOW_MOTION
+        ) {
+            return null
+        }
+        if (requestState == null) {
+            return null
+        }
+
+        return session.takeIf {
+            SlowMotionOptions.matchesSession(
+                mode = configuration.cameraMode,
+                requestedProfile = configuration.slowMotionProfile,
+                boundProfile = it.profile,
+                bindingRevision = revision,
+                requestConfigurationRevision = requestState.configurationRevision,
+                requestConfigurationMatches = requestState.configuration === configuration,
+                requestCameraMatches = requestState.cameraId == configuration.camera.cameraId,
+            )
+        }
+    }
+
+    private fun currentSlowMotionSession(): SlowMotionSession? {
+        val revision = slowMotionBindingRevision ?: return null
+        if (!isCurrentSlowMotionBinding(revision)) {
+            return null
+        }
+
+        return matchingSlowMotionSession(
+            _cameraConfiguration.value,
+            slowMotionSession,
+            revision,
+            captureRequestState.value,
+        )
+    }
+
     fun onSlowMotionSessionBound(
         session: SlowMotionSession,
         bindingRevision: Long,
@@ -1979,8 +2082,18 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
         if (!isCurrentSlowMotionBinding(bindingRevision)) {
             return false
         }
+        val configuration = _cameraConfiguration.value as? CameraConfiguration.Video
+            ?: return false
+        val requested = configuration.slowMotionProfile
+        if (requested != null && requested != session.profile) {
+            return false
+        }
+        if (session.profile !in session.supportedProfiles) {
+            return false
+        }
         slowMotionTorchFailed.value = false
         slowMotionSession = session
+        slowMotionBindingRevision = bindingRevision
         _slowMotionProfile.value = session.profile
         return true
     }
@@ -1990,6 +2103,7 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
             return
         }
         slowMotionSession = null
+        slowMotionBindingRevision = null
         slowMotionTorchFailed.value = false
         _slowMotionProfile.value = null
         cancelPendingVideoStart()
@@ -2416,6 +2530,68 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
                 videoFrameRate = videoFrameRate,
             )
         }
+
+    /**
+     * Cycle the validated slow-motion resolution.
+     */
+    fun cycleSlowMotionQuality() = cycleSlowMotionProfile { profiles, current ->
+        SlowMotionOptions.nextProfile(
+            profiles.filter { it.frameRateRange == current.frameRateRange },
+            current,
+        ) { it.quality }
+    }
+
+    /**
+     * Cycle the validated slow-motion capture frame rate.
+     */
+    fun cycleSlowMotionFrameRate() = cycleSlowMotionProfile { profiles, current ->
+        SlowMotionOptions.nextProfile(
+            profiles.filter {
+                it.quality == current.quality &&
+                    it.size == current.size
+            },
+            current,
+        ) { it.captureFrameRate }
+    }
+
+    private fun cycleSlowMotionProfile(
+        select: (
+            List<SlowMotionProfile>,
+            SlowMotionProfile,
+        ) -> SlowMotionProfile?,
+    ) {
+        if (!rebindMutex.tryLock()) {
+            return
+        }
+
+        try {
+            if (!isSlowMotionSelected ||
+                !slowMotionLaunchAllowed.value ||
+                !canRestartCamera() ||
+                videoRecordingIsSlowMotion.value ||
+                isStoppingVideoRecording.value ||
+                pendingSlowMotionExit
+            ) {
+                return
+            }
+
+            val configuration = _cameraConfiguration.value
+                as? CameraConfiguration.Video ?: return
+            val session = currentSlowMotionSession() ?: return
+            val next = select(session.supportedProfiles, session.profile)
+                ?: return
+
+            if (next == session.profile || next !in session.supportedProfiles) {
+                return
+            }
+
+            publishCameraConfiguration(
+                configuration.copy(slowMotionProfile = next)
+            )
+        } finally {
+            rebindMutex.unlock()
+        }
+    }
 
     /**
      * Cycle the video dynamic range.

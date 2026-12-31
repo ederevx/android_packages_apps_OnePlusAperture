@@ -556,10 +556,26 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
             if (!viewModel.isSlowMotionOwned) viewModel.cyclePhotoAspectRatio()
         }
         videoQualityButton.setOnClickListener {
-            if (!viewModel.isSlowMotionOwned) viewModel.cycleVideoQuality()
+            when (viewModel.cameraMode.value) {
+                CameraMode.SLOW_MOTION -> viewModel.cycleSlowMotionQuality()
+                CameraMode.VIDEO -> {
+                    if (!viewModel.isSlowMotionOwned) {
+                        viewModel.cycleVideoQuality()
+                    }
+                }
+                else -> Unit
+            }
         }
         videoFrameRateButton.setOnClickListener {
-            if (!viewModel.isSlowMotionOwned) viewModel.cycleVideoFrameRate()
+            when (viewModel.cameraMode.value) {
+                CameraMode.SLOW_MOTION -> viewModel.cycleSlowMotionFrameRate()
+                CameraMode.VIDEO -> {
+                    if (!viewModel.isSlowMotionOwned) {
+                        viewModel.cycleVideoFrameRate()
+                    }
+                }
+                else -> Unit
+            }
         }
         videoDynamicRangeButton.setOnClickListener {
             if (!viewModel.isSlowMotionOwned) viewModel.cycleVideoDynamicRange()
@@ -1693,52 +1709,25 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         }
 
         launch {
-            viewModel.videoQuality.collectLatest { videoQuality ->
-                // Update secondary bar buttons
-                videoQualityButton.setCompoundDrawablesWithIntrinsicBounds(
-                    0,
-                    when (videoQuality) {
-                        Quality.SD -> R.drawable.ic_sd
-                        Quality.HD -> R.drawable.ic_hd
-                        Quality.FHD -> R.drawable.ic_full_hd
-                        Quality.QHD -> R.drawable.ic_qhd
-                        Quality.UHD -> R.drawable.ic_4k
-                        else -> throw Exception("Unknown video quality $videoQuality")
-                    },
-                    0,
-                    0
-                )
-                videoQualityButton.setText(
-                    when (videoQuality) {
-                        Quality.SD -> R.string.video_quality_sd
-                        Quality.HD -> R.string.video_quality_hd
-                        Quality.FHD -> R.string.video_quality_fhd
-                        Quality.QHD -> R.string.video_quality_qhd
-                        Quality.UHD -> R.string.video_quality_uhd
-                        else -> throw Exception("Unknown video quality $videoQuality")
+            viewModel.videoToolbarState.collectLatest { state ->
+                if (state.quality != null) {
+                    updateVideoQualityButton(state.quality)
+                    videoQualityButton.isVisible = true
+                    videoFrameRateButton.isVisible = true
+                    videoFrameRateButton.text = state.frameRate?.let {
+                        resources.getString(R.string.video_framerate_value, it)
+                    } ?: resources.getString(R.string.video_framerate_auto)
+                } else {
+                    videoQualityButton.isVisible = false
+                    videoFrameRateButton.isVisible = false
+                    videoFrameRateButton.text = if (state.binding) {
+                        ""
+                    } else {
+                        resources.getString(R.string.video_framerate_auto)
                     }
-                )
-            }
-        }
-
-        launch {
-            viewModel.isVideoQualityButtonEnabled.collectLatest { isVideoQualityButtonEnabled ->
-                videoQualityButton.isEnabled = isVideoQualityButtonEnabled
-            }
-        }
-
-        launch {
-            viewModel.videoFrameRate.collectLatest { videoFrameRate ->
-                // Update secondary bar buttons
-                videoFrameRateButton.text = videoFrameRate?.let {
-                    resources.getString(R.string.video_framerate_value, it.value)
-                } ?: resources.getString(R.string.video_framerate_auto)
-            }
-        }
-
-        launch {
-            viewModel.isVideoFrameRateButtonEnabled.collectLatest { isVideoFrameRateButtonEnabled ->
-                videoFrameRateButton.isEnabled = isVideoFrameRateButtonEnabled
+                }
+                videoQualityButton.isEnabled = state.qualityEnabled
+                videoFrameRateButton.isEnabled = state.frameRateEnabled
             }
         }
 
@@ -1986,6 +1975,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                     cameraInfo,
                     videoConfiguration.camera.slowMotionProfiles,
                     targetRotation,
+                    videoConfiguration.slowMotionProfile,
                 )
             }
         } catch (e: Exception) {
@@ -2523,6 +2513,32 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         finish()
     }
 
+    private fun updateVideoQualityButton(quality: Quality) {
+        videoQualityButton.setCompoundDrawablesWithIntrinsicBounds(
+            0,
+            when (quality) {
+                Quality.SD -> R.drawable.ic_sd
+                Quality.HD -> R.drawable.ic_hd
+                Quality.FHD -> R.drawable.ic_full_hd
+                Quality.QHD -> R.drawable.ic_qhd
+                Quality.UHD -> R.drawable.ic_4k
+                else -> throw Exception("Unknown video quality $quality")
+            },
+            0,
+            0
+        )
+        videoQualityButton.setText(
+            when (quality) {
+                Quality.SD -> R.string.video_quality_sd
+                Quality.HD -> R.string.video_quality_hd
+                Quality.FHD -> R.string.video_quality_fhd
+                Quality.QHD -> R.string.video_quality_qhd
+                Quality.UHD -> R.string.video_quality_uhd
+                else -> throw Exception("Unknown video quality $quality")
+            }
+        )
+    }
+
     private fun configureOptionsToolbar(mode: CameraMode) {
         setOpenOptionsToolbar(null, animate = false)
         secondaryTopBarLayout.clearAnimation()
@@ -2537,8 +2553,6 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         proOptionsButton.isVisible = pro
 
         aspectRatioButton.isVisible = mode.isPhoto
-        videoQualityButton.isVisible = video
-        videoFrameRateButton.isVisible = video
         videoDynamicRangeButton.isVisible = video
         micButton.isVisible = video
 
