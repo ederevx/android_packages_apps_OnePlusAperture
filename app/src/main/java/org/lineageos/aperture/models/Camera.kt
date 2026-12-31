@@ -39,7 +39,7 @@ import kotlin.reflect.safeCast
     ExperimentalZeroShutterLag::class,
 )
 class Camera private constructor(
-    private val cameraInfo: CameraInfo,
+    val cameraInfo: CameraInfo,
     val logicalZoomRatios: SortedMap<Float, Float>,
     additionalVideoFrameRates: Map<Quality, Map<FrameRate, Boolean>>,
     val supportedExtensionModes: Set<Int>,
@@ -344,18 +344,36 @@ class Camera private constructor(
                 DynamicRange.SDR
             ).toSet()
 
-            SlowMotionProfile.PREFERRED_PROFILES.filter { profile ->
-                if (profile.quality !in supportedQualities ||
-                    profile.size !in highSpeedVideoSizes
-                ) {
-                    return@filter false
+            val profiles = highSpeedVideoSizes.flatMap { size ->
+                val quality = when {
+                    size.width >= 1920 && size.height >= 1080 -> Quality.FHD
+                    size.width >= 1280 && size.height >= 720 -> Quality.HD
+                    else -> return@flatMap emptyList()
+                }
+                if (quality !in supportedQualities) {
+                    return@flatMap emptyList()
                 }
 
-                val fpsRanges = streamConfigurationMap.getHighSpeedVideoFpsRangesFor(
-                    profile.size
-                ) ?: return@filter false
+                val fpsRanges = streamConfigurationMap.getHighSpeedVideoFpsRangesFor(size)
+                    ?: return@flatMap emptyList()
 
-                fpsRanges.any { it == profile.frameRateRange }
+                fpsRanges.mapNotNull { range ->
+                    if (!SlowMotionCatalog.acceptsRange(range.lower, range.upper)) {
+                        return@mapNotNull null
+                    }
+                    SlowMotionProfile(quality, size, range)
+                }
+            }
+
+            val ordered = SlowMotionCatalog.ordered(
+                profiles.map { HighSpeedFormat(it.size.width, it.size.height, it.captureFrameRate) }
+            )
+            ordered.mapNotNull { format ->
+                profiles.firstOrNull {
+                    it.size.width == format.width &&
+                        it.size.height == format.height &&
+                        it.captureFrameRate == format.fps
+                }
             }
         } catch (e: IllegalArgumentException) {
             logSlowMotionProfilesFailure(e)

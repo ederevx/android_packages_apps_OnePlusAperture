@@ -69,6 +69,9 @@
     <string name="manual_wb_value">WB\n%1$s</string>
     <string name="manual_focus_auto">FOCUS AUTO</string>
     <string name="manual_focus_inf">FOCUS\nINF</string>
+    <string name="camera_option_loading">Loading</string>
+    <string name="video_quality_loading">Resolution loading</string>
+    <string name="video_fps_loading">Frame rate loading</string>
     <string name="manual_focus_value">FOCUS\n%1$.2f D</string>
     <string name="manual_wb_incandescent_short">INCAND.</string>
     <string name="manual_wb_fluorescent_short">FLUOR.</string>
