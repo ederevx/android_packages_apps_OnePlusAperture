@@ -5,6 +5,7 @@
 
 package org.lineageos.aperture.models
 
+import android.net.Uri
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import java.io.ByteArrayOutputStream
@@ -40,6 +41,18 @@ sealed interface Event {
      * Show a camera configuration failure.
      */
     data object CameraConfigurationError : Event
+
+    /**
+     * Slow-motion video was saved successfully.
+     */
+    data class SlowMotionCaptured(
+        val uri: Uri,
+    ) : Event
+
+    /**
+     * Slow motion is unavailable or its recording failed.
+     */
+    data object SlowMotionError : Event
 
     /**
      * Photo capture event.

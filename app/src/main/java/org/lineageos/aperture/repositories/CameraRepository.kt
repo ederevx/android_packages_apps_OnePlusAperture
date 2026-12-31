@@ -26,6 +26,7 @@ import kotlinx.coroutines.flow.asFlow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.mapLatest
 import kotlinx.coroutines.flow.shareIn
+import kotlinx.coroutines.guava.await
 import org.lineageos.aperture.ext.permissionGranted
 import org.lineageos.aperture.models.Camera
 import org.lineageos.aperture.models.CameraFacing
@@ -45,6 +46,11 @@ class CameraRepository(
     private val cameraProvider by lazy {
         requireCameraPermission()
         ProcessCameraProvider.getInstance(context).get()
+    }
+
+    suspend fun getCameraProvider(): ProcessCameraProvider {
+        requireCameraPermission()
+        return ProcessCameraProvider.getInstance(context).await()
     }
 
     /**

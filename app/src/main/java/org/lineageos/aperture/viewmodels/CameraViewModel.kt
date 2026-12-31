@@ -22,6 +22,7 @@ import androidx.camera.core.ExperimentalZeroShutterLag
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.extensions.ExtensionMode
+import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.video.Quality
 import androidx.camera.video.Recording
 import androidx.camera.video.VideoRecordEvent
@@ -33,8 +34,13 @@ import androidx.core.location.LocationRequestCompat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.asFlow
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -59,6 +65,7 @@ import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.withContext
 import org.lineageos.aperture.ext.applicationContext
 import org.lineageos.aperture.ext.broadcastReceiverFlow
 import org.lineageos.aperture.ext.flashMode
@@ -89,11 +96,13 @@ import org.lineageos.aperture.models.NoiseReductionMode
 import org.lineageos.aperture.models.PhotoOutputFormat
 import org.lineageos.aperture.models.Rotation
 import org.lineageos.aperture.models.ShadingMode
+import org.lineageos.aperture.models.SlowMotionProfile
 import org.lineageos.aperture.models.ThermalStatus
 import org.lineageos.aperture.models.TimerMode
 import org.lineageos.aperture.qr.QrImageAnalyzer
 import org.lineageos.aperture.repositories.CameraRepository
 import org.lineageos.aperture.utils.CameraSoundsUtils
+import org.lineageos.aperture.utils.SlowMotionSession
 import org.lineageos.aperture.utils.StorageUtils
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.ExecutorService
@@ -143,6 +152,33 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
      * CameraX's [LifecycleCameraController].
      */
     val cameraController = LifecycleCameraController(applicationContext)
+
+    private val _slowMotionEnabled = MutableStateFlow(false)
+    val slowMotionEnabled = _slowMotionEnabled.asStateFlow()
+
+    private val _slowMotionProfile = MutableStateFlow<SlowMotionProfile?>(null)
+    val slowMotionProfile = _slowMotionProfile.asStateFlow()
+
+    private val videoRecordingIsSlowMotion = MutableStateFlow(false)
+    private val isStoppingVideoRecording = MutableStateFlow(false)
+
+    private val isSlowMotionOwned: Boolean
+        get() = _slowMotionEnabled.value || videoRecordingIsSlowMotion.value
+
+    val isSlowMotionActive = combine(
+        slowMotionEnabled,
+        videoRecordingIsSlowMotion,
+    ) { slowMotionEnabled, videoRecordingIsSlowMotion ->
+        slowMotionEnabled || videoRecordingIsSlowMotion
+    }
+        .stateIn(
+            viewModelScope,
+            started = SharingStarted.Eagerly,
+            initialValue = false,
+        )
+
+    private var slowMotionSession: SlowMotionSession? = null
+    private var isCleared = false
 
     /**
      * Mutex used to rebind the camera.
@@ -408,11 +444,15 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
         preferencesRepository.photoFlashMode,
         preferencesRepository.videoFlashMode,
         qrFlashMode,
-    ) { cameraConfiguration, photoFlashMode, videoFlashMode, qrFlashMode ->
-        when (cameraConfiguration.cameraMode) {
-            CameraMode.PHOTO -> photoFlashMode
-            CameraMode.VIDEO -> videoFlashMode
-            CameraMode.QR -> qrFlashMode
+        isSlowMotionActive,
+    ) { cameraConfiguration, photoFlashMode, videoFlashMode, qrFlashMode, isSlowMotionActive ->
+        when {
+            isSlowMotionActive -> FlashMode.OFF
+            else -> when (cameraConfiguration.cameraMode) {
+                CameraMode.PHOTO -> photoFlashMode
+                CameraMode.VIDEO -> videoFlashMode
+                CameraMode.QR -> qrFlashMode
+            }
         }
     }
         .flowOn(Dispatchers.IO)
@@ -461,8 +501,10 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
         cameraState,
         cameraMode,
         manualControls,
-    ) { cameraState, cameraMode, manualControls ->
-        manualControls == null &&
+        isSlowMotionActive,
+    ) { cameraState, cameraMode, manualControls, isSlowMotionActive ->
+        !isSlowMotionActive &&
+                manualControls == null &&
                 (cameraState == CameraState.IDLE || cameraMode == CameraMode.VIDEO)
     }
         .flowOn(Dispatchers.IO)
@@ -886,11 +928,17 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
      */
     val videoRecording = MutableStateFlow<Recording?>(null)
 
+    private var videoStartJob: Job? = null
+    private var videoRecordingGeneration = 0L
+    private var pendingSlowMotionExit = false
+
     val isVideoMicButtonEnabled = combine(
         cameraState,
         videoRecording,
-    ) { cameraState, videoRecording ->
-        cameraState == CameraState.IDLE || videoRecording?.isAudioSourceConfigured == true
+        isSlowMotionActive,
+    ) { cameraState, videoRecording, isSlowMotionActive ->
+        !isSlowMotionActive &&
+                (cameraState == CameraState.IDLE || videoRecording?.isAudioSourceConfigured == true)
     }
 
     /**
@@ -1062,6 +1110,11 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
     }
 
     override fun onCleared() {
+        isCleared = true
+        cancelPendingVideoStart()
+        stopVideoRecording()
+        slowMotionSession = null
+        _slowMotionProfile.value = null
         cameraController.unbind()
 
         cameraExecutor.shutdown()
@@ -1104,6 +1157,9 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
         mode: Int,
     ) = cameraRepository.getExtensionEnabledCameraSelector(camera, mode)
 
+    suspend fun getCameraProvider(): ProcessCameraProvider =
+        cameraRepository.getCameraProvider()
+
     /**
      * Get whether we can restart the camera.
      */
@@ -1116,11 +1172,18 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
      */
     fun selectCamera(
         camera: Camera,
-    ) = updateConfiguration<CameraConfiguration> { cameraConfiguration ->
-        createInitialCameraConfiguration(
-            camera = camera,
-            cameraMode = cameraConfiguration.cameraMode,
-        )
+    ): Boolean {
+        if (isSlowMotionOwned) {
+            requestSlowMotionExit()
+            if (isSlowMotionOwned) return false
+        }
+
+        return updateConfiguration<CameraConfiguration> { cameraConfiguration ->
+            createInitialCameraConfiguration(
+                camera = camera,
+                cameraMode = cameraConfiguration.cameraMode,
+            )
+        }
     }
 
     fun takePhoto() {
@@ -1257,11 +1320,17 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
 
     fun captureVideo() {
         if (cameraState.value != CameraState.IDLE) {
-            if (cameraController.isRecording) {
-                // Stop the current recording session.
-                videoRecording.value?.stop()
-            }
+            stopVideoRecording()
             return
+        }
+
+        val activeSlowMotionSession = if (_slowMotionEnabled.value) {
+            slowMotionSession ?: run {
+                onSlowMotionUnavailable()
+                return
+            }
+        } else {
+            null
         }
 
         // Disallow state changes while we are about to prepare for recording video
@@ -1269,6 +1338,8 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
 
         // Update duration text
         videoRecordingDuration.value = 0L
+        isStoppingVideoRecording.value = false
+        pendingSlowMotionExit = false
 
         // Create output options object which contains file + metadata
         val outputOptions = StorageUtils.getVideoMediaStoreOutputOptions(
@@ -1279,58 +1350,340 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
 
         // Play shutter sound
         val delayTime = if (cameraSoundsUtils.playStartVideoRecording()) 500L else 0L
+        val generation = ++videoRecordingGeneration
+        videoRecordingIsSlowMotion.value = activeSlowMotionSession != null
 
-        viewModelScope.launch {
-            delay(delayTime)
+        var lifetime: RecordingLifetime? = null
+        videoStartJob?.cancel()
+        videoStartJob = viewModelScope.launch {
+            try {
+                delay(delayTime)
 
-            // Start recording
-            videoRecording.value = cameraController.startRecording(
-                outputOptions,
-                videoAudioConfig,
-                cameraExecutor,
-            ) {
-                viewModelScope.launch {
-                    videoRecordEvent.emit(it)
+                if (generation != videoRecordingGeneration ||
+                    cameraState.value != CameraState.PRE_RECORDING_VIDEO
+                ) {
+                    return@launch
+                }
+                if (activeSlowMotionSession != null &&
+                    activeSlowMotionSession !== slowMotionSession
+                ) {
+                    return@launch
+                }
+                if (activeSlowMotionSession == null && _slowMotionEnabled.value) {
+                    return@launch
                 }
 
-                when (it) {
-                    is VideoRecordEvent.Start -> {
-                        cameraState.value = CameraState.RECORDING_VIDEO
-                    }
-
-                    is VideoRecordEvent.Pause -> {
-                        cameraState.value = CameraState.RECORDING_VIDEO_PAUSED
-                    }
-
-                    is VideoRecordEvent.Resume -> {
-                        cameraState.value = CameraState.RECORDING_VIDEO
-                    }
-
-                    is VideoRecordEvent.Status -> {
-                        videoRecordingDuration.value = it.recordingStats.recordedDurationNanos
-                    }
-
-                    is VideoRecordEvent.Finalize -> {
-                        cameraSoundsUtils.playStopVideoRecording()
-                        if (it.error != VideoRecordEvent.Finalize.ERROR_NO_VALID_DATA) {
-                            Log.d(
-                                LOG_TAG,
-                                "Video capture succeeded: ${it.outputResults.outputUri}",
-                            )
-
-                            if (!inSingleCaptureMode.value) {
-                                mediaRepository.broadcastNewVideo(it.outputResults.outputUri)
-                            }
+                val newLifetime = RecordingLifetime(
+                    generation = generation,
+                    isSlowMotion = activeSlowMotionSession != null,
+                )
+                lifetime = newLifetime
+                val recording = if (activeSlowMotionSession != null) {
+                    activeSlowMotionSession.prepareRecording(applicationContext, outputOptions)
+                        .start(newLifetime.executor) { event ->
+                            onVideoRecordEvent(newLifetime, event)
                         }
-                        cameraState.value = CameraState.IDLE
-                        videoRecording.value = null
+                } else {
+                    cameraController.startRecording(
+                        outputOptions,
+                        videoAudioConfig,
+                        newLifetime.executor,
+                    ) { event ->
+                        onVideoRecordEvent(newLifetime, event)
+                    }
+                }
+
+                if (generation != videoRecordingGeneration ||
+                    cameraState.value != CameraState.PRE_RECORDING_VIDEO
+                ) {
+                    recording.stop()
+                    return@launch
+                }
+
+                videoRecording.value = recording
+                videoStartJob = null
+            } catch (e: CancellationException) {
+                lifetime?.dispose()
+                throw e
+            } catch (e: Exception) {
+                lifetime?.dispose()
+                if (generation == videoRecordingGeneration) {
+                    videoStartJob = null
+                    isStoppingVideoRecording.value = false
+                    videoRecordingIsSlowMotion.value = false
+                    cameraState.value = CameraState.IDLE
+                    if (activeSlowMotionSession != null) {
+                        emitEvent(Event.SlowMotionError)
+                    } else {
+                        Log.e(LOG_TAG, "Video capture failed to start", e)
                     }
                 }
             }
         }
     }
 
+    private fun stopVideoRecording() {
+        if (isStoppingVideoRecording.value) {
+            return
+        }
+        val recording = videoRecording.value ?: return
+        isStoppingVideoRecording.value = true
+        recording.stop()
+    }
+
+    private fun stopSlowMotionRecordingIfActive() {
+        if (!videoRecordingIsSlowMotion.value) {
+            return
+        }
+        stopVideoRecording()
+    }
+
+    private fun cancelPendingVideoStart() {
+        val job = videoStartJob
+        if (job?.isActive == true) {
+            job.cancel()
+        }
+        videoStartJob = null
+
+        if (cameraState.value != CameraState.PRE_RECORDING_VIDEO) {
+            return
+        }
+
+        if (videoRecording.value != null) {
+            stopVideoRecording()
+            return
+        }
+
+        videoRecordingGeneration++
+        cameraState.value = CameraState.IDLE
+        videoRecordingDuration.value = 0L
+        isStoppingVideoRecording.value = false
+        videoRecordingIsSlowMotion.value = false
+    }
+
+    private fun onVideoRecordEvent(
+        lifetime: RecordingLifetime,
+        event: VideoRecordEvent,
+    ) {
+        lifetime.scope.launch {
+            if (lifetime.generation != videoRecordingGeneration) {
+                if (event is VideoRecordEvent.Finalize) {
+                    handleVideoRecordFinalize(lifetime, event)
+                }
+                return@launch
+            }
+            when (event) {
+                is VideoRecordEvent.Start -> {
+                    cameraState.value = CameraState.RECORDING_VIDEO
+                    videoRecordEvent.emit(event)
+                }
+
+                is VideoRecordEvent.Pause -> {
+                    cameraState.value = CameraState.RECORDING_VIDEO_PAUSED
+                    videoRecordEvent.emit(event)
+                }
+
+                is VideoRecordEvent.Resume -> {
+                    cameraState.value = CameraState.RECORDING_VIDEO
+                    videoRecordEvent.emit(event)
+                }
+
+                is VideoRecordEvent.Status -> {
+                    videoRecordingDuration.value = event.recordingStats.recordedDurationNanos
+                    videoRecordEvent.emit(event)
+                }
+
+                is VideoRecordEvent.Finalize ->
+                    handleVideoRecordFinalize(lifetime, event)
+            }
+        }
+    }
+
+    private suspend fun broadcastRecordedVideo(uri: Uri) {
+        try {
+            withContext(Dispatchers.IO) {
+                mediaRepository.broadcastNewVideo(uri)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(LOG_TAG, "Unable to broadcast recorded video", e)
+        }
+    }
+
+    private suspend fun finalizeSlowMotionOutput(
+        event: VideoRecordEvent.Finalize,
+    ): Uri? {
+        val outputUri: Uri? = event.outputResults.outputUri
+        if (!event.hasError() && outputUri != null && outputUri != Uri.EMPTY) {
+            broadcastRecordedVideo(outputUri)
+            return outputUri
+        }
+
+        if (outputUri != null && outputUri != Uri.EMPTY) {
+            val deleted = withContext(Dispatchers.IO) {
+                mediaRepository.deleteMedia(outputUri)
+            }
+            if (!deleted) {
+                Log.w(LOG_TAG, "Unable to delete failed slow-motion output: $outputUri")
+            }
+        }
+        return null
+    }
+
+    private suspend fun handleVideoRecordFinalize(
+        lifetime: RecordingLifetime,
+        event: VideoRecordEvent.Finalize,
+    ) {
+        if (lifetime.generation == videoRecordingGeneration) {
+            isStoppingVideoRecording.value = true
+            videoStartJob = null
+        }
+
+        try {
+            if (lifetime.isSlowMotion) {
+                val outputUri = finalizeSlowMotionOutput(event)
+                if (lifetime.generation == videoRecordingGeneration) {
+                    if (outputUri != null) {
+                        Log.d(LOG_TAG, "Slow-motion video capture succeeded: $outputUri")
+                        _event.emit(Event.SlowMotionCaptured(outputUri))
+                    } else {
+                        Log.w(
+                            LOG_TAG,
+                            "Slow-motion video capture failed: ${event.error}",
+                            event.cause,
+                        )
+                        _event.emit(Event.SlowMotionError)
+                    }
+                }
+            } else {
+                if (event.error != VideoRecordEvent.Finalize.ERROR_NO_VALID_DATA) {
+                    Log.d(
+                        LOG_TAG,
+                        "Video capture succeeded: ${event.outputResults.outputUri}",
+                    )
+                    if (!inSingleCaptureMode.value) {
+                        broadcastRecordedVideo(event.outputResults.outputUri)
+                    }
+                }
+                if (lifetime.generation == videoRecordingGeneration) {
+                    videoRecordEvent.emit(event)
+                }
+            }
+        } finally {
+            try {
+                if (!isCleared && lifetime.generation == videoRecordingGeneration) {
+                    cameraSoundsUtils.playStopVideoRecording()
+                }
+            } catch (e: Exception) {
+                Log.w(LOG_TAG, "Unable to play stop video sound", e)
+            }
+            try {
+                if (lifetime.generation == videoRecordingGeneration) {
+                    cameraState.value = CameraState.IDLE
+                    videoRecording.value = null
+                    videoRecordingIsSlowMotion.value = false
+                    if (lifetime.isSlowMotion) {
+                        videoRecordingDuration.value = 0L
+                    }
+                    if (pendingSlowMotionExit) {
+                        pendingSlowMotionExit = false
+                        _slowMotionEnabled.value = false
+                    }
+                    isStoppingVideoRecording.value = false
+                }
+            } finally {
+                lifetime.dispose()
+            }
+        }
+    }
+
+    fun enterSlowMotion(allowUnlockedOrdinaryLaunch: Boolean): Boolean {
+        if (!allowUnlockedOrdinaryLaunch ||
+            inSingleCaptureMode.value ||
+            cameraState.value != CameraState.IDLE ||
+            !_captureRequestReady.value ||
+            isSlowMotionOwned
+        ) {
+            return false
+        }
+
+        val configuration = _cameraConfiguration.value as? CameraConfiguration.Video
+            ?: return false
+
+        if (configuration.extensionMode != ExtensionMode.NONE ||
+            configuration.camera.slowMotionProfiles.isEmpty()
+        ) {
+            return false
+        }
+
+        forceTorch.value = false
+        videoRecordingDuration.value = 0L
+        _slowMotionEnabled.value = true
+        return true
+    }
+
+    fun requestSlowMotionExit() {
+        if (!_slowMotionEnabled.value || pendingSlowMotionExit) {
+            return
+        }
+
+        if (videoRecording.value != null) {
+            pendingSlowMotionExit = true
+            stopVideoRecording()
+            return
+        }
+
+        if (cameraState.value == CameraState.PRE_RECORDING_VIDEO) {
+            cancelPendingVideoStart()
+        }
+        _slowMotionEnabled.value = false
+    }
+
+    fun interruptSlowMotion() {
+        if (!_slowMotionEnabled.value && !videoRecordingIsSlowMotion.value) {
+            return
+        }
+
+        cancelPendingVideoStart()
+        stopSlowMotionRecordingIfActive()
+        pendingSlowMotionExit = false
+        _slowMotionEnabled.value = false
+    }
+
+    fun onSlowMotionUnavailable() {
+        cancelPendingVideoStart()
+        stopSlowMotionRecordingIfActive()
+        pendingSlowMotionExit = false
+        if (_slowMotionEnabled.value) {
+            _slowMotionEnabled.value = false
+            emitEvent(Event.SlowMotionError)
+        }
+    }
+
+    fun onSlowMotionSessionBound(session: SlowMotionSession): Boolean {
+        if (!_slowMotionEnabled.value) {
+            return false
+        }
+        slowMotionSession = session
+        _slowMotionProfile.value = session.profile
+        return true
+    }
+
+    fun onSlowMotionSessionReleased(session: SlowMotionSession) {
+        if (slowMotionSession !== session) {
+            return
+        }
+        slowMotionSession = null
+        _slowMotionProfile.value = null
+        cancelPendingVideoStart()
+        stopSlowMotionRecordingIfActive()
+    }
+
     fun onVideoRecordingStateButtonPress() {
+        if (isSlowMotionOwned || isStoppingVideoRecording.value) {
+            return
+        }
         when (cameraState.value) {
             CameraState.RECORDING_VIDEO -> videoRecording.value?.pause()
             CameraState.RECORDING_VIDEO_PAUSED -> videoRecording.value?.resume()
@@ -1343,35 +1696,45 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
     /**
      * Flip the camera.
      */
-    fun flipCamera() = updateConfiguration<CameraConfiguration> { cameraConfiguration ->
-        val cameraForCycling = camerasForCycling.value
+    fun flipCamera(): Boolean {
+        if (isSlowMotionOwned) {
+            requestSlowMotionExit()
+            if (isSlowMotionOwned) return false
+        }
 
-        val cameraFacing = cameraForCycling.keys.sortedWith(
-            cameraFacingComparator
-        ).next(cameraConfiguration.camera.cameraFacing) ?: error("No camera available")
+        return updateConfiguration<CameraConfiguration> { cameraConfiguration ->
+            val cameraForCycling = camerasForCycling.value
 
-        val camera = when (cameraFacing) {
-            CameraFacing.UNKNOWN -> null
-            CameraFacing.FRONT -> cameraRepository.mainFrontCamera
-            CameraFacing.BACK -> cameraRepository.mainBackCamera
-            CameraFacing.EXTERNAL -> null
-        } ?: cameraForCycling[cameraFacing]?.firstOrNull() ?: error(
-            "Camera with facing $cameraFacing not available"
-        )
+            val cameraFacing = cameraForCycling.keys.sortedWith(
+                cameraFacingComparator
+            ).next(cameraConfiguration.camera.cameraFacing) ?: error("No camera available")
 
-        preferencesRepository.lastCameraFacing.value = camera.cameraFacing
+            val camera = when (cameraFacing) {
+                CameraFacing.UNKNOWN -> null
+                CameraFacing.FRONT -> cameraRepository.mainFrontCamera
+                CameraFacing.BACK -> cameraRepository.mainBackCamera
+                CameraFacing.EXTERNAL -> null
+            } ?: cameraForCycling[cameraFacing]?.firstOrNull() ?: error(
+                "Camera with facing $cameraFacing not available"
+            )
 
-        emitEvent(Event.FlipCameraAnimation)
+            preferencesRepository.lastCameraFacing.value = camera.cameraFacing
 
-        createInitialCameraConfiguration(
-            camera = camera,
-            cameraMode = cameraConfiguration.cameraMode,
-        )
+            emitEvent(Event.FlipCameraAnimation)
+
+            createInitialCameraConfiguration(
+                camera = camera,
+                cameraMode = cameraConfiguration.cameraMode,
+            )
+        }
     }
 
     fun setCameraMode(
         cameraMode: CameraMode,
     ) = viewModelScope.launch {
+        if (isSlowMotionOwned) {
+            return@launch
+        }
         updateConfiguration<CameraConfiguration> { cameraConfiguration ->
             if (cameraConfiguration.cameraMode == cameraMode) {
                 return@updateConfiguration cameraConfiguration
@@ -1399,12 +1762,18 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
     /**
      * Switch to the previous camera mode.
      */
-    fun previousCameraMode() = cameraMode.value.previous()?.let { setCameraMode(it) }
+    fun previousCameraMode() {
+        if (isSlowMotionOwned) return
+        cameraMode.value.previous()?.let { setCameraMode(it) }
+    }
 
     /**
      * Switch to the next camera mode.
      */
-    fun nextCameraMode() = cameraMode.value.next()?.let { setCameraMode(it) }
+    fun nextCameraMode() {
+        if (isSlowMotionOwned) return
+        cameraMode.value.next()?.let { setCameraMode(it) }
+    }
 
     /**
      * Cycle flash mode
@@ -1413,7 +1782,7 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
      * @return true if the flash mode was changed, false otherwise
      */
     fun cycleFlashMode(forceTorch: Boolean): Boolean {
-        if (_manualControls.value != null) {
+        if (isSlowMotionOwned || _manualControls.value != null) {
             return false
         }
 
@@ -1621,6 +1990,9 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
      */
     @Suppress("MissingPermission")
     fun setVideoMicrophoneEnabled(videoMicrophoneEnabled: Boolean) {
+        if (isSlowMotionOwned || isStoppingVideoRecording.value) {
+            return
+        }
         videoAudioConfig = when (videoMicrophoneEnabled) {
             true -> AudioConfig.create(true)
             false -> AudioConfig.AUDIO_DISABLED
@@ -1736,6 +2108,10 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
      * @param zoomRatio The zoom ratio to apply
      */
     fun smoothZoom(zoomRatio: Float) {
+        if (isSlowMotionOwned) {
+            return
+        }
+
         val acquired = zoomGestureMutex.tryLock()
         if (!acquired) {
             return
@@ -2122,6 +2498,19 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
             } ?: false
         } finally {
             rebindMutex.unlock()
+        }
+    }
+
+    private class RecordingLifetime(
+        val generation: Long,
+        val isSlowMotion: Boolean,
+    ) {
+        val executor: ExecutorService = Executors.newSingleThreadExecutor()
+        val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+        fun dispose() {
+            scope.cancel()
+            executor.shutdown()
         }
     }
 

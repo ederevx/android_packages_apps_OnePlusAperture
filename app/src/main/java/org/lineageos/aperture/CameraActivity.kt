@@ -27,6 +27,7 @@ import android.util.Log
 import android.view.GestureDetector
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.Surface
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.ArrayAdapter
@@ -69,6 +70,7 @@ import androidx.core.view.isInvisible
 import androidx.core.view.isVisible
 import androidx.core.view.updateLayoutParams
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.asFlow
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import coil3.load
@@ -84,10 +86,14 @@ import com.google.android.material.slider.Slider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.guava.await
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -150,6 +156,7 @@ import org.lineageos.aperture.utils.ExifUtils
 import org.lineageos.aperture.utils.GoogleLensUtils
 import org.lineageos.aperture.utils.PermissionsManager
 import org.lineageos.aperture.utils.ShortcutsUtils
+import org.lineageos.aperture.utils.SlowMotionSession
 import org.lineageos.aperture.viewmodels.CameraViewModel
 import java.io.ByteArrayInputStream
 import java.io.FileNotFoundException
@@ -723,6 +730,19 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                             .show()
                     }
 
+                    Event.SlowMotionError -> {
+                        Snackbar.make(
+                            secondaryBottomBarLayout,
+                            R.string.slow_motion_error,
+                            Snackbar.LENGTH_LONG,
+                        )
+                            .setAnchorView(secondaryBottomBarLayout)
+                            .setAction(android.R.string.ok) {}
+                            .show()
+                    }
+
+                    is Event.SlowMotionCaptured -> onCapturedMedia(event.uri)
+
                     is Event.FlipCameraAnimation ->
                         (flipCameraButton.drawable as AnimatedVectorDrawable).start()
 
@@ -762,11 +782,22 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         }
 
         launch {
-            viewModel.cameraConfiguration.collectLatest { configuration ->
+            combine(
+                viewModel.cameraConfiguration,
+                viewModel.slowMotionEnabled,
+            ) { configuration, slowMotionEnabled ->
+                configuration to slowMotionEnabled
+            }.collectLatest { (configuration, slowMotionEnabled) ->
                 val bindingRevision = viewModel.beginCameraBinding(configuration)
                     ?: return@collectLatest
 
                 try {
+                    if (slowMotionEnabled) {
+                        bindSlowMotionSession(configuration, bindingRevision)
+                        return@collectLatest
+                    }
+
+                    viewModel.cameraState.first { it == CameraState.IDLE }
                     val binding = viewModel.runCameraBinding(bindingRevision) {
                         bindCameraUseCases(configuration)
                         viewModel.cameraController.initializationFuture.await()
@@ -1623,6 +1654,114 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         when (animation) {
             VideoRecordingStateAnimation.Init -> drawable.reset()
             else -> drawable.start()
+        }
+    }
+
+    private suspend fun bindSlowMotionSession(
+        configuration: CameraConfiguration,
+        bindingRevision: Long,
+    ) {
+        val videoConfiguration = configuration as? CameraConfiguration.Video ?: run {
+            viewModel.onSlowMotionUnavailable()
+            return
+        }
+
+        val provider = try {
+            viewModel.getCameraProvider()
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            Log.w(LOG_TAG, "Unable to obtain camera provider for slow motion", e)
+            viewModel.onSlowMotionUnavailable()
+            return
+        }
+
+        val cameraInfo = try {
+            provider.getCameraInfo(videoConfiguration.camera.cameraSelector)
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            Log.w(LOG_TAG, "Unable to resolve camera info for slow motion", e)
+            viewModel.onSlowMotionUnavailable()
+            return
+        }
+
+        val targetRotation = viewFinder.display?.rotation ?: Surface.ROTATION_0
+        val session = try {
+            withContext(Dispatchers.IO) {
+                SlowMotionSession.create(
+                    cameraInfo,
+                    videoConfiguration.camera.slowMotionProfiles,
+                    targetRotation,
+                )
+            }
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            Log.w(LOG_TAG, "Unable to create slow-motion session", e)
+            viewModel.onSlowMotionUnavailable()
+            return
+        } ?: run {
+            viewModel.onSlowMotionUnavailable()
+            return
+        }
+
+        val currentState = viewModel.captureRequestState.value
+        if (currentState == null ||
+            !viewModel.isCurrentCaptureRequestState(bindingRevision, currentState, configuration)
+        ) {
+            return
+        }
+
+        viewModel.cameraController.enableTorch(false)
+        screenFlashView.setController(null)
+        viewFinder.controller = null
+        viewModel.cameraController.unbind()
+
+        var bound = false
+        try {
+            session.attachPreview(viewFinder.surfaceProvider)
+            val camera = try {
+                session.bind(provider, this, videoConfiguration.camera.cameraSelector)
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                Log.w(LOG_TAG, "Unable to bind slow-motion session", e)
+                viewModel.onSlowMotionUnavailable()
+                return
+            }
+            bound = true
+            if (!viewModel.onSlowMotionSessionBound(session)) {
+                return
+            }
+
+            coroutineScope {
+                launch {
+                    camera.cameraInfo.cameraState.asFlow().collect { cameraState ->
+                        cameraState.error?.let { error ->
+                            Log.e(
+                                LOG_TAG,
+                                "Slow-motion camera error: code: ${error.code}, type: ${error.type}",
+                                error.cause,
+                            )
+                            viewModel.onSlowMotionUnavailable()
+                        }
+                    }
+                }
+                awaitCancellation()
+            }
+        } finally {
+            viewModel.endCameraBinding(bindingRevision)
+            if (bound) {
+                viewModel.onSlowMotionSessionReleased(session)
+            }
+            try {
+                session.unbind(provider)
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                Log.w(LOG_TAG, "Unable to unbind slow-motion session", e)
+            } finally {
+                session.clearPreviewSurfaceProvider()
+                screenFlashView.setController(viewModel.cameraController)
+                screenFlashView.setScreenFlashWindow(window)
+                viewFinder.controller = viewModel.cameraController
+            }
         }
     }
 

@@ -85,6 +85,7 @@
     <string name="manual_focus_content_description">Manual focus, %1$s</string>
     <string name="camera_configuration_error">Couldn\'t configure camera</string>
     <string name="manual_controls_error">Couldn\'t apply manual controls</string>
+    <string name="slow_motion_error">Couldn\'t use slow motion</string>
 
     <string name="grid_off">GRID OFF</string>
     <string name="grid_on_3">GRID 3x3</string>
