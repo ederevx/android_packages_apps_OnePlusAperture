@@ -15,6 +15,7 @@ import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
 import android.view.OrientationEventListener
 import androidx.camera.core.AspectRatio
@@ -1481,6 +1482,9 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
             }
             when (event) {
                 is VideoRecordEvent.Start -> {
+                    if (lifetime.isSlowMotion) {
+                        lifetime.startedAtNanos = SystemClock.elapsedRealtimeNanos()
+                    }
                     cameraState.value = CameraState.RECORDING_VIDEO
                     videoRecordEvent.emit(event)
                 }
@@ -1496,7 +1500,13 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
                 }
 
                 is VideoRecordEvent.Status -> {
-                    videoRecordingDuration.value = event.recordingStats.recordedDurationNanos
+                    videoRecordingDuration.value = if (lifetime.isSlowMotion) {
+                        lifetime.startedAtNanos?.let { startedAtNanos ->
+                            SystemClock.elapsedRealtimeNanos() - startedAtNanos
+                        } ?: 0L
+                    } else {
+                        event.recordingStats.recordedDurationNanos
+                    }
                     videoRecordEvent.emit(event)
                 }
 
@@ -2515,6 +2525,7 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
         val generation: Long,
         val isSlowMotion: Boolean,
     ) {
+        var startedAtNanos: Long? = null
         val executor: ExecutorService = Executors.newSingleThreadExecutor()
         val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
