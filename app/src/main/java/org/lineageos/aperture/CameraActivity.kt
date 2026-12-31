@@ -295,7 +295,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
     private var modeChromeTargets: List<View> = emptyList()
     private var modeChromeAlpha = 1f
     private var appliedCameraMode: CameraMode? = null
-    private var previewStreaming = false
+    private var pendingChromeMode: CameraMode? = null
     private var previewBlurAnimator: ValueAnimator? = null
 
     private data class ManualToolbarSnapshot(
@@ -749,8 +749,6 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         viewFinder.previewStreamState.observe(this) {
             when (it) {
                 PreviewView.StreamState.STREAMING -> {
-                    previewStreaming = true
-
                     // Reveal the freshly bound preview
                     hidePreviewBlur()
 
@@ -887,6 +885,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                         selection.generation,
                         selection.requested,
                     )
+                    applyModeChromeSelection(selection)
                 }
             }
         }
@@ -952,6 +951,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
 
     override fun onStop() {
         cancelModeChromeFade()
+        pendingChromeMode = null
         setOpenOptionsToolbar(null, animate = false)
         if (viewModel.isSlowMotionOwned) {
             viewModel.interruptSlowMotion()
@@ -1185,10 +1185,11 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                 cameraModeSelectorLayout.isVisible = true
                 cameraModeSelectorLayout.setCurrentCameraMode(cameraMode)
 
-                // Update primary bar buttons
-                shutterButton.isInvisible = cameraMode == CameraMode.QR
-
-                applyCameraModeChrome(cameraMode)
+                when (pendingChromeMode) {
+                    null -> applyCameraModeChrome(cameraMode)
+                    cameraMode -> pendingChromeMode = null
+                    else -> Unit
+                }
             }
         }
 
@@ -1753,37 +1754,47 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
 
         launch {
             combine(
-                viewModel.cameraMode,
-                viewModel.cameraState,
-                viewModel.captureRequestReady,
-                viewModel.manualControlLimits,
-                viewModel.captureRequestState,
-            ) { cameraMode, cameraState, captureRequestReady, limits, state ->
-                ManualToolbarSnapshot(
-                    cameraMode,
-                    cameraState,
-                    captureRequestReady,
-                    limits,
-                    state,
-                )
-            }.collectLatest { snapshot ->
-                val controls = snapshot.state?.manualControls
-                if (controls?.focusDistance != null) {
-                    handler.removeMessages(MSG_HIDE_FOCUS_RING)
-                    viewFinderFocus.isVisible = false
+                combine(
+                    viewModel.cameraMode,
+                    viewModel.cameraState,
+                    viewModel.captureRequestReady,
+                    viewModel.manualControlLimits,
+                    viewModel.captureRequestState,
+                ) { cameraMode, cameraState, captureRequestReady, limits, state ->
+                    ManualToolbarSnapshot(
+                        cameraMode,
+                        cameraState,
+                        captureRequestReady,
+                        limits,
+                        state,
+                    )
+                },
+                displayedCameraMode,
+            ) { snapshot, displayedMode -> snapshot to displayedMode }
+                .collectLatest { (snapshot, displayedMode) ->
+                    val controls = snapshot.state?.manualControls
+                    if (controls?.focusDistance != null) {
+                        handler.removeMessages(MSG_HIDE_FOCUS_RING)
+                        viewFinderFocus.isVisible = false
+                    }
+                    if (controls != null) {
+                        exposureLevel.isVisible = false
+                        handler.removeMessages(MSG_HIDE_EXPOSURE_SLIDER)
+                    }
+                    // Hold the manual row to the mode the chrome presents: the outgoing row
+                    // has to fade out with the chrome instead of emptying while it is still
+                    // opaque, and the incoming row must not land before the fade midpoint.
+                    if (snapshot.cameraMode != displayedMode) {
+                        return@collectLatest
+                    }
+                    renderManualToolbar(
+                        displayedMode,
+                        snapshot.cameraState,
+                        snapshot.captureRequestReady,
+                        snapshot.limits,
+                        snapshot.state,
+                    )
                 }
-                if (controls != null) {
-                    exposureLevel.isVisible = false
-                    handler.removeMessages(MSG_HIDE_EXPOSURE_SLIDER)
-                }
-                renderManualToolbar(
-                    snapshot.cameraMode,
-                    snapshot.cameraState,
-                    snapshot.captureRequestReady,
-                    snapshot.limits,
-                    snapshot.state,
-                )
-            }
         }
 
         launch {
@@ -2075,6 +2086,27 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
     }
 
     /**
+     * Present the mode the user selected straight away, on the UI timeline, without waiting for
+     * the camera to publish the new configuration or for the viewfinder to rebind.
+     */
+    private fun applyModeChromeSelection(selection: CameraViewModel.ModeSelection) {
+        val requested = selection.requested
+        if (requested != null) {
+            pendingChromeMode = requested
+            applyCameraModeChrome(requested)
+            return
+        }
+
+        // The selection settled: fall back to the applied mode when the camera refused it.
+        val pending = pendingChromeMode ?: return
+        if (viewModel.cameraMode.value == pending) {
+            return
+        }
+        pendingChromeMode = null
+        applyCameraModeChrome(viewModel.cameraMode.value)
+    }
+
+    /**
      * Apply the UI owned by [cameraMode], fading the controls that visibly change on the
      * switch. Switches that only reshuffle options palette controls are applied straight away.
      */
@@ -2089,6 +2121,9 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
             // Update secondary bottom bar buttons
             googleLensButton.isVisible = cameraMode == CameraMode.QR && isGoogleLensAvailable
 
+            // Update primary bar buttons
+            shutterButton.isInvisible = cameraMode == CameraMode.QR
+
             // Hand the incoming mode to the mode driven toolbars
             displayedCameraMode.value = cameraMode
         }
@@ -2096,7 +2131,6 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         val fromMode = previousMode?.takeIf { it != cameraMode }
         if (fromMode == null ||
             !ModeChrome.hasVisibleChange(fromMode, cameraMode) ||
-            !previewStreaming ||
             !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
         ) {
             snapModeChrome(apply)

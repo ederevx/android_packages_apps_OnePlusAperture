@@ -70,6 +70,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.lineageos.aperture.ext.applicationContext
 import org.lineageos.aperture.ext.broadcastReceiverFlow
 import org.lineageos.aperture.ext.flashMode
@@ -2177,7 +2178,14 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
 
         return viewModelScope.launch {
             try {
-                applyCameraMode(cameraMode, generation)
+                if (applyCameraMode(cameraMode, generation)) {
+                    // Hold the selection until the mode the UI follows reflects it, so the
+                    // selector and the mode chrome keep presenting the requested mode for the
+                    // whole transition instead of flashing the outgoing one.
+                    withTimeoutOrNull(MODE_SELECTION_SETTLE_TIMEOUT_MS) {
+                        this@CameraViewModel.cameraMode.first { it == cameraMode }
+                    }
+                }
             } finally {
                 if (generation == modeSelectionGeneration) {
                     _modeSelection.value = ModeSelection(
@@ -2194,7 +2202,7 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
     private suspend fun applyCameraMode(
         cameraMode: CameraMode,
         generation: Long,
-    ) {
+    ): Boolean {
         while (true) {
             currentCoroutineContext().ensureActive()
 
@@ -2205,12 +2213,12 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
                 isStoppingVideoRecording.value ||
                 videoRecordingIsSlowMotion.value
             ) {
-                return
+                return false
             }
 
-            val currentConfiguration = _cameraConfiguration.value ?: return
+            val currentConfiguration = _cameraConfiguration.value ?: return false
             if (currentConfiguration.cameraMode == cameraMode) {
-                return
+                return true
             }
 
             val inventorySnapshot = cameraRepository.cameras.replayCache.lastOrNull()
@@ -2240,12 +2248,12 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
                 currentConfiguration.camera.cameraFacing,
             ) ?: run {
                 Log.e(LOG_TAG, "No camera supports the requested camera mode $cameraMode")
-                return
+                return false
             }
 
             currentCoroutineContext().ensureActive()
             if (generation != modeSelectionGeneration) {
-                return
+                return false
             }
             if (_cameraConfiguration.value !== currentConfiguration) {
                 continue
@@ -2303,10 +2311,10 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
             }
 
             if (applied) {
-                return
+                return true
             }
             if (!retry || generation != modeSelectionGeneration) {
-                return
+                return false
             }
         }
     }
@@ -3261,6 +3269,8 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
 
     companion object {
         private val LOG_TAG = CameraViewModel::class.simpleName!!
+
+        private const val MODE_SELECTION_SETTLE_TIMEOUT_MS = 1_000L
 
         private const val SINGLE_CAPTURE_PHOTO_BUFFER_INITIAL_SIZE_BYTES = 8 * 1024 * 1024 // 8 MiB
 
