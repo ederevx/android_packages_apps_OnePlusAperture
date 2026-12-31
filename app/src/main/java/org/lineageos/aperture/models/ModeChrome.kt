@@ -58,8 +58,11 @@ enum class ModeChrome(val inOptionsPalette: Boolean) {
         }
 
         /** Chrome whose visibility differs between [from] and [to]. */
-        fun changed(from: CameraMode, to: CameraMode): Set<ModeChrome> =
-            visibleIn(from) xor visibleIn(to)
+        fun changed(from: CameraMode, to: CameraMode): Set<ModeChrome> {
+            val fromChrome = visibleIn(from)
+            val toChrome = visibleIn(to)
+            return (fromChrome - toChrome) + (toChrome - fromChrome)
+        }
 
         /**
          * Whether [from] -> [to] visibly changes on screen chrome, i.e. whether the switch needs
