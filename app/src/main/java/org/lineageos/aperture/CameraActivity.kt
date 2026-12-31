@@ -2055,8 +2055,10 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         viewFinder.controller = null
         viewModel.cameraController.unbind()
 
+        val previousScaleType = viewFinder.scaleType
         var bound = false
         try {
+            viewFinder.scaleType = PreviewView.ScaleType.FILL_CENTER
             session.attachPreview(viewFinder.surfaceProvider)
             val camera = try {
                 session.bind(provider, this, videoConfiguration.camera.cameraSelector)
@@ -2097,6 +2099,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                     viewModel.onSlowMotionSessionReleased(session)
                 }
                 session.clearPreviewSurfaceProvider()
+                viewFinder.scaleType = previousScaleType
                 screenFlashView.setController(viewModel.cameraController)
                 screenFlashView.setScreenFlashWindow(window)
                 viewFinder.controller = viewModel.cameraController
