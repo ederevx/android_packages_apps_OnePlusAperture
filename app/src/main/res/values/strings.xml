@@ -73,6 +73,15 @@
     <string name="manual_controls_exposure_content_description">Pro controls, manual exposure</string>
     <string name="manual_controls_white_balance_content_description">Pro controls, white balance</string>
     <string name="manual_controls_combined_content_description">Pro controls, manual exposure and white balance</string>
+    <string name="manual_controls_focus_content_description">Pro controls, manual focus</string>
+    <string name="manual_controls_with_focus_content_description">%1$s, %2$s</string>
+    <string name="manual_focus_title">Manual focus</string>
+    <string name="manual_focus_infinity">Focus at infinity</string>
+    <string name="manual_focus_diopters">Focus: %1$.2f D</string>
+    <string name="manual_focus_less_than">Focus: less than %1$.2f D</string>
+    <string name="manual_focus_summary">MF\nOn</string>
+    <string name="manual_focus_combined_summary">Pro\nMF</string>
+    <string name="manual_focus_content_description">Manual focus, %1$s</string>
     <string name="camera_configuration_error">Couldn\'t configure camera</string>
     <string name="manual_controls_error">Couldn\'t apply manual controls</string>
 

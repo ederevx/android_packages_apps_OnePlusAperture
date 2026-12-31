@@ -2046,6 +2046,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         val current = viewModel.manualControls.value
         val hasExposure = limits.exposure != null
         val hasWhiteBalance = limits.whiteBalances.isNotEmpty()
+        val hasFocus = limits.focus != null
 
         val content = layoutInflater.inflate(R.layout.dialog_manual_exposure, null, false)
         val manualExposureGroup =
@@ -2059,11 +2060,20 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         val manualWhiteBalanceGroup =
             content.findViewById<LinearLayout>(R.id.manualWhiteBalanceGroup)
         val manualWhiteBalance = content.findViewById<Spinner>(R.id.manualWhiteBalance)
+        val manualFocusGroup =
+            content.findViewById<LinearLayout>(R.id.manualFocusGroup)
+        val manualFocusEnabled =
+            content.findViewById<MaterialSwitch>(R.id.manualFocusEnabled)
+        val manualFocusLabel = content.findViewById<TextView>(R.id.manualFocusLabel)
+        val manualFocus = content.findViewById<Slider>(R.id.manualFocus)
 
         manualExposureGroup.isVisible = hasExposure
         manualWhiteBalanceGroup.isVisible = hasWhiteBalance
+        manualFocusGroup.isVisible = hasFocus
+        manualFocusEnabled.isChecked = current?.focusDistance != null
 
-        val combinedCapabilities = hasExposure && hasWhiteBalance
+        val combinedCapabilities =
+            hasExposure && (hasWhiteBalance || hasFocus)
         manualExposureEnabled.isVisible = combinedCapabilities
         manualExposureEnabled.isChecked = hasExposure &&
                 (!combinedCapabilities || current?.exposure != null)
@@ -2140,6 +2150,40 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
             refreshExposureEnabled()
         }
 
+        var draftFocusDistance: Float? = null
+
+        limits.focus?.let { focusLimits ->
+            var distance = current?.focusDistance ?: 0f
+            draftFocusDistance = distance
+
+            fun updateFocusLabel() {
+                val label = focusDistanceLabel(distance)
+                manualFocusLabel.text = label
+                manualFocus.contentDescription = label
+            }
+
+            fun updateFocusEnabled() {
+                val enabled = manualFocusEnabled.isChecked
+                manualFocus.isEnabled = enabled
+                manualFocusLabel.isEnabled = enabled
+            }
+
+            manualFocus.value = focusLimits.positionOf(distance)
+
+            manualFocus.addOnChangeListener { _, value, _ ->
+                distance = focusLimits.valueAt(value)
+                draftFocusDistance = distance
+                updateFocusLabel()
+            }
+
+            manualFocusEnabled.setOnCheckedChangeListener { _, _ ->
+                updateFocusEnabled()
+            }
+
+            updateFocusLabel()
+            updateFocusEnabled()
+        }
+
         val choices = listOf<WhiteBalance?>(null) + limits.whiteBalances
         if (hasWhiteBalance) {
             val adapter = ArrayAdapter(
@@ -2160,7 +2204,9 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
             return viewModel.cameraState.value == CameraState.IDLE &&
                     viewModel.captureRequestReady.value &&
                     liveState.revision == openingRevision &&
-                    liveState.configuration === openingConfiguration
+                    liveState.configuration === openingConfiguration &&
+                    viewModel.manualControlLimits.value == limits &&
+                    viewModel.manualControls.value == current
         }
 
         MaterialAlertDialogBuilder(this)
@@ -2174,8 +2220,8 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
             .setNegativeButton(android.R.string.cancel, null)
             .setPositiveButton(R.string.manual_exposure_apply) { _, _ ->
                 if (isStillCurrent()) {
-                    val exposure = if (limits.exposure != null &&
-                        (limits.whiteBalances.isEmpty() || manualExposureEnabled.isChecked)
+                    val exposure = if (hasExposure &&
+                        (!combinedCapabilities || manualExposureEnabled.isChecked)
                     ) {
                         draftExposure
                     } else {
@@ -2188,8 +2234,16 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                         choices[manualWhiteBalance.selectedItemPosition]
                     }
 
+                    val focusDistance = draftFocusDistance?.takeIf {
+                        manualFocusEnabled.isChecked
+                    }
+
                     viewModel.setManualControls(
-                        ManualControls.create(exposure, whiteBalance)
+                        ManualControls.create(
+                            exposure = exposure,
+                            whiteBalance = whiteBalance,
+                            focusDistance = focusDistance,
+                        )
                     )
                 }
             }
@@ -2201,14 +2255,18 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         val manualControls = viewModel.manualControls.value
         val exposure = manualControls?.exposure
         val whiteBalance = manualControls?.whiteBalance
+        val focusDistance = manualControls?.focusDistance
+
+        var text: String
+        var contentDescription: String
         when {
             exposure != null && whiteBalance != null -> {
                 val shutterSpeed = formatShutterSpeed(exposure.exposureTimeNs)
-                manualExposureButton.text = resources.getString(
+                text = resources.getString(
                     R.string.manual_combined_summary,
                     exposure.sensitivity,
                 )
-                manualExposureButton.contentDescription = resources.getString(
+                contentDescription = resources.getString(
                     R.string.manual_combined_content_description,
                     exposure.sensitivity,
                     shutterSpeed,
@@ -2218,12 +2276,12 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
 
             exposure != null -> {
                 val shutterSpeed = formatShutterSpeed(exposure.exposureTimeNs)
-                manualExposureButton.text = resources.getString(
+                text = resources.getString(
                     R.string.manual_exposure_summary,
                     exposure.sensitivity,
                     shutterSpeed,
                 )
-                manualExposureButton.contentDescription = resources.getString(
+                contentDescription = resources.getString(
                     R.string.manual_exposure_content_description,
                     exposure.sensitivity,
                     shutterSpeed,
@@ -2231,28 +2289,82 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
             }
 
             whiteBalance != null -> {
-                manualExposureButton.setText(R.string.manual_white_balance_summary)
-                manualExposureButton.contentDescription = resources.getString(
+                text = resources.getString(R.string.manual_white_balance_summary)
+                contentDescription = resources.getString(
                     R.string.manual_white_balance_content_description,
                     whiteBalanceLabel(whiteBalance),
                 )
             }
 
             else -> {
-                manualExposureButton.text = resources.getString(R.string.manual_exposure)
-                manualExposureButton.contentDescription = resources.getString(
-                    when {
-                        limits?.exposure != null &&
-                                limits.whiteBalances.isNotEmpty() ->
-                            R.string.manual_controls_combined_content_description
+                text = resources.getString(R.string.manual_exposure)
+                val base = when {
+                    limits?.exposure != null && limits.whiteBalances.isNotEmpty() ->
+                        R.string.manual_controls_combined_content_description
 
-                        limits?.whiteBalances?.isNotEmpty() == true ->
-                            R.string.manual_controls_white_balance_content_description
+                    limits?.whiteBalances?.isNotEmpty() == true ->
+                        R.string.manual_controls_white_balance_content_description
 
-                        else -> R.string.manual_controls_exposure_content_description
-                    }
-                )
+                    limits?.exposure != null ->
+                        R.string.manual_controls_exposure_content_description
+
+                    else -> null
+                }
+
+                contentDescription = when {
+                    base == null && limits?.focus != null ->
+                        resources.getString(
+                            R.string.manual_controls_focus_content_description
+                        )
+
+                    base != null && limits?.focus != null ->
+                        resources.getString(
+                            R.string.manual_controls_with_focus_content_description,
+                            resources.getString(base),
+                            resources.getString(R.string.manual_focus_title),
+                        )
+
+                    else -> resources.getString(
+                        base ?: R.string.manual_controls_exposure_content_description
+                    )
+                }
             }
+        }
+
+        if (focusDistance != null) {
+            val focusDescription = resources.getString(
+                R.string.manual_focus_content_description,
+                focusDistanceLabel(focusDistance),
+            )
+            if (exposure != null || whiteBalance != null) {
+                text = resources.getString(R.string.manual_focus_combined_summary)
+                contentDescription = resources.getString(
+                    R.string.manual_controls_with_focus_content_description,
+                    contentDescription,
+                    focusDescription,
+                )
+            } else {
+                text = resources.getString(R.string.manual_focus_summary)
+                contentDescription = focusDescription
+            }
+        }
+
+        manualExposureButton.text = text
+        manualExposureButton.contentDescription = contentDescription
+    }
+
+    private fun focusDistanceLabel(distance: Float): String {
+        if (distance == 0f) {
+            return resources.getString(R.string.manual_focus_infinity)
+        }
+
+        val label = resources.getString(R.string.manual_focus_diopters, distance)
+        val zeroLabel = resources.getString(R.string.manual_focus_diopters, 0f)
+        return if (label == zeroLabel) {
+            // The resource formats two decimals; a smaller positive value would read 0.00 D.
+            resources.getString(R.string.manual_focus_less_than, 0.01f)
+        } else {
+            label
         }
     }
 

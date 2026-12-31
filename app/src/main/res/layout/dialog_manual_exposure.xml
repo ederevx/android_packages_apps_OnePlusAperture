@@ -85,5 +85,36 @@
 
         </LinearLayout>
 
+        <LinearLayout
+            android:id="@+id/manualFocusGroup"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
+            android:orientation="vertical">
+
+            <com.google.android.material.materialswitch.MaterialSwitch
+                android:id="@+id/manualFocusEnabled"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="@string/manual_focus_title" />
+
+            <TextView
+                android:id="@+id/manualFocusLabel"
+                style="@style/TextAppearance.Material3.TitleMedium"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:labelFor="@id/manualFocus" />
+
+            <com.google.android.material.slider.Slider
+                android:id="@+id/manualFocus"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:contentDescription="@string/manual_focus_title"
+                android:stepSize="0"
+                android:valueFrom="0"
+                android:valueTo="1" />
+
+        </LinearLayout>
+
     </LinearLayout>
 </ScrollView>
