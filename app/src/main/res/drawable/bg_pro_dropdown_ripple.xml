@@ -6,12 +6,14 @@
 <ripple xmlns:android="http://schemas.android.com/apk/res/android"
     android:color="?attr/colorControlHighlight">
     <item>
-        <shape android:shape="oval">
+        <shape android:shape="rectangle">
+            <corners android:radius="@dimen/camera_pro_trigger_corner_radius" />
             <solid android:color="#99000000" />
         </shape>
     </item>
     <item android:id="@android:id/mask">
-        <shape android:shape="oval">
+        <shape android:shape="rectangle">
+            <corners android:radius="@dimen/camera_pro_trigger_corner_radius" />
             <solid android:color="@android:color/white" />
         </shape>
     </item>

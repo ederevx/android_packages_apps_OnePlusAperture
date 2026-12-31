@@ -5,11 +5,14 @@
 
 package org.lineageos.aperture.models
 
+import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureRequest
+import android.media.MediaRecorder
 import android.os.Build
 import android.util.Log
+import android.util.Size
 import androidx.annotation.OptIn
 import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
@@ -113,6 +116,12 @@ class Camera private constructor(
         FrameRate.fromRange(it.toClosedRange())
     }.toSet()
 
+    private val streamConfigurationMap by lazy {
+        camera2CameraInfo.getCameraCharacteristic(
+            CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP
+        )
+    }
+
     val slowMotionProfiles: List<SlowMotionProfile> by lazy {
         readSlowMotionProfiles()
     }
@@ -129,9 +138,15 @@ class Camera private constructor(
 
     val supportedVideoQualities =
         videoQualityForDynamicRanges.values.flatten().toSet().associateWith {
+            val minFrameDuration = videoCapabilities.getResolution(it, DynamicRange.SDR)
+                ?.let { size -> minFrameDurationFor(size) }
+            val baseFrameRates = VideoFrameRateSupport.filter(
+                supportedVideoFrameRates,
+                minFrameDuration,
+            )
             VideoQualityInfo(
                 it,
-                supportedVideoFrameRates.toMutableSet().apply {
+                baseFrameRates.toMutableSet().apply {
                     additionalVideoFrameRates[it].orEmpty().forEach { (frameRate, remove) ->
                         if (remove) {
                             remove(frameRate)
@@ -318,6 +333,19 @@ class Camera private constructor(
     ): Set<T> = getCameraCharacteristic(key)?.toSet().orEmpty().mapNotNull {
         mapper(it)
     }.toSet()
+
+    private fun minFrameDurationFor(size: Size): Long? {
+        val map = streamConfigurationMap ?: return null
+        val mediaRecorder = map.getOutputMinFrameDuration(
+            MediaRecorder::class.java,
+            size,
+        )
+        if (mediaRecorder > 0) {
+            return mediaRecorder
+        }
+        return map.getOutputMinFrameDuration(SurfaceTexture::class.java, size)
+            .takeIf { it > 0 }
+    }
 
     private fun readSlowMotionProfiles(): List<SlowMotionProfile> {
         return try {

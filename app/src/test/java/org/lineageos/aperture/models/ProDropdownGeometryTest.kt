@@ -155,7 +155,20 @@ class ProDropdownGeometryTest {
             rowHeight = 140,
             island = ProDropdownGeometry.Bounds(0, 100, 100, 120),
         )
-        assertEquals(140, clearance)
+        assertEquals(130, clearance)
+    }
+
+    @Test
+    fun expandedGapSeparatesChevronBackdropFromToolbar() {
+        val half = ProDropdownGeometry.layout(0.5f, 28, 80, gap = 8)
+        val open = ProDropdownGeometry.layout(1f, 28, 80, gap = 8)
+
+        assertEquals(44f, half.triggerTranslationY)
+        assertEquals(72f, half.iconTop)
+        assertEquals(68, half.backgroundBottom)
+        assertEquals(88f, open.triggerTranslationY)
+        assertEquals(116f, open.iconTop)
+        assertEquals(108, open.backgroundBottom)
     }
 
     @Test

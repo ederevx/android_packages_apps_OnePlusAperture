@@ -2757,6 +2757,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
             progress = proDropdownProgress,
             safeTop = proOptionsButton.paddingTop,
             rowHeight = proTopBarLayout.height,
+            gap = resources.getDimensionPixelSize(R.dimen.camera_pro_trigger_gap),
         )
 
         proOptionsButton.translationY = geometry.triggerTranslationY
@@ -2829,8 +2830,9 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         val gap = resources.getDimensionPixelSize(
             R.dimen.camera_pro_dropdown_margin
         )
-        val size = resources.getDimensionPixelSize(
-            R.dimen.camera_pro_trigger_size
+        val size = maxOf(
+            resources.getDimensionPixelSize(R.dimen.camera_pro_trigger_width),
+            resources.getDimensionPixelSize(R.dimen.camera_pro_trigger_height),
         )
 
         val finder = Rect()

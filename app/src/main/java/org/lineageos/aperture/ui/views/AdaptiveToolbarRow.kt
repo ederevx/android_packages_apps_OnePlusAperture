@@ -5,13 +5,18 @@
 
 package org.lineageos.aperture.ui.views
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
+import android.animation.ValueAnimator
 import android.content.Context
 import android.util.AttributeSet
 import android.view.View
+import android.view.animation.AccelerateDecelerateInterpolator
 import android.widget.Button
 import android.widget.LinearLayout
 import org.lineageos.aperture.R
 import org.lineageos.aperture.ext.smoothRotate
+import org.lineageos.aperture.models.Rotation
 import org.lineageos.aperture.models.ToolbarGeometry
 import kotlin.math.ceil
 
@@ -22,37 +27,66 @@ class AdaptiveToolbarRow @JvmOverloads constructor(
 ) : LinearLayout(context, attrs, defStyleAttr) {
     private val baselineWidths = mutableMapOf<Int, Int>()
     private val baselineMargins = mutableMapOf<Int, Pair<Int, Int>>()
-    private var compensationRotation = 0f
-    private var quarterTurns = 0
+    private var currentRotation = 0f
+    private var targetRotation = 0f
+    private var rotationAnimator: ValueAnimator? = null
     private var rotationGeneration = 0
-    private var rotationAnimationActive = false
 
     fun setCompensationRotation(rotation: Float) {
-        if (rotation == compensationRotation) {
+        if (rotation == targetRotation) {
             return
         }
-        compensationRotation = rotation
-        quarterTurns = ToolbarGeometry.quarterTurnsFromRotation(rotation)
+        targetRotation = rotation
+        rotationAnimator?.cancel()
+        rotationAnimator = null
         val generation = ++rotationGeneration
-        rotationAnimationActive = true
-        requestLayout()
 
         var animated = false
         for (index in 0 until childCount) {
             val child = getChildAt(index)
             if (child is Button && child.visibility == View.VISIBLE) {
-                child.smoothRotate(rotation) {
-                    if (generation == rotationGeneration) {
-                        rotationAnimationActive = false
-                        requestLayout()
-                    }
-                }
+                child.smoothRotate(rotation)
                 animated = true
             }
         }
         if (!animated) {
-            rotationAnimationActive = false
+            currentRotation = targetRotation
+            requestLayout()
+            return
         }
+
+        val delta = Rotation.getDifference(currentRotation, targetRotation)
+        rotationAnimator = ValueAnimator.ofFloat(
+            currentRotation,
+            currentRotation + delta,
+        ).apply {
+            duration = ROTATION_DURATION_MS
+            interpolator = AccelerateDecelerateInterpolator()
+            addUpdateListener { animator ->
+                if (generation == rotationGeneration) {
+                    currentRotation = animator.animatedValue as Float
+                    requestLayout()
+                }
+            }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    if (generation == rotationGeneration) {
+                        currentRotation = targetRotation
+                        rotationAnimator = null
+                        requestLayout()
+                    }
+                }
+            })
+        }
+        rotationAnimator?.start()
+        requestLayout()
+    }
+
+    override fun onDetachedFromWindow() {
+        rotationGeneration++
+        rotationAnimator?.cancel()
+        rotationAnimator = null
+        super.onDetachedFromWindow()
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
@@ -108,18 +142,23 @@ class AdaptiveToolbarRow @JvmOverloads constructor(
 
         var marginsChanged = false
         var contentHeight = 0
+        val settledRotation = ((currentRotation % 360f) + 360f) % 360f
         for (index in 0 until childCount) {
             val child = getChildAt(index)
             if (child !is Button || child.visibility != View.VISIBLE) {
                 continue
             }
+            // Buttons that become visible after a rotation still need its orientation.
+            if (rotationAnimator == null && child.rotation != settledRotation) {
+                child.rotation = settledRotation
+            }
             val width = child.measuredWidth
             val height = child.measuredHeight
-            val extent = if (rotationAnimationActive) {
-                ToolbarGeometry.projectedEnvelope(width, height)
-            } else {
-                ToolbarGeometry.rotatedExtent(width, height, quarterTurns)
-            }
+            val extent = ToolbarGeometry.rotatedExtentAt(
+                width,
+                height,
+                currentRotation,
+            )
             val occupiedWidth = maxOf(width, extent.width)
             val occupiedHeight = maxOf(height, extent.height)
             val extraWidth = (occupiedWidth - width).coerceAtLeast(0)
@@ -160,7 +199,7 @@ class AdaptiveToolbarRow @JvmOverloads constructor(
             button.compoundPaddingTop -
             button.compoundPaddingBottom
         if (layout.lineCount == 0) {
-            return true
+            return false
         }
         if (layout.height > availableHeight) {
             return true
@@ -195,5 +234,10 @@ class AdaptiveToolbarRow @JvmOverloads constructor(
         val horizontalPadding = button.compoundPaddingLeft + button.compoundPaddingRight
         val contentWidth = maxOf(maxLineWidth, topDrawableWidth.toFloat())
         return ceil(contentWidth + horizontalPadding).toInt() + 2
+    }
+
+    private companion object {
+        // Matches the default duration of the ViewPropertyAnimator used by smoothRotate.
+        const val ROTATION_DURATION_MS = 300L
     }
 }

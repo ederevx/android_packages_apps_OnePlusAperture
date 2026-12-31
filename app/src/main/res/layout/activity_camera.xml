@@ -81,7 +81,7 @@
 
     <FrameLayout
         android:id="@+id/proOptionsButton"
-        android:layout_width="@dimen/camera_pro_trigger_size"
+        android:layout_width="@dimen/camera_pro_trigger_width"
         android:layout_height="wrap_content"
         android:clickable="true"
         android:contentDescription="@string/pro_options_expand"
@@ -93,8 +93,8 @@
 
         <org.lineageos.aperture.ui.views.ProChevronView
             android:id="@+id/proChevron"
-            android:layout_width="@dimen/camera_pro_trigger_size"
-            android:layout_height="@dimen/camera_pro_trigger_size"
+            android:layout_width="@dimen/camera_pro_trigger_width"
+            android:layout_height="@dimen/camera_pro_trigger_height"
             android:layout_gravity="bottom|center_horizontal"
             android:background="@drawable/bg_pro_dropdown_ripple"
             android:clickable="false"

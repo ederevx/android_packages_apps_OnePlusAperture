@@ -34,12 +34,14 @@ object ProDropdownGeometry {
         progress: Float,
         safeTop: Int,
         rowHeight: Int,
+        gap: Int = 0,
     ): Layout {
         val clamped = progress.coerceIn(0f, 1f)
         val displacement = rowHeight * clamped
+        val triggerTranslationY = displacement + gap * clamped
         return Layout(
-            triggerTranslationY = displacement,
-            iconTop = safeTop + displacement,
+            triggerTranslationY = triggerTranslationY,
+            iconTop = safeTop + triggerTranslationY,
             rowTranslationY = displacement - rowHeight,
             backgroundBottom = (safeTop + displacement).roundToInt(),
             chevronRotation = 180f * clamped,

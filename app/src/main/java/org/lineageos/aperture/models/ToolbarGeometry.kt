@@ -5,43 +5,32 @@
 
 package org.lineageos.aperture.models
 
+import kotlin.math.abs
 import kotlin.math.ceil
-import kotlin.math.hypot
+import kotlin.math.cos
+import kotlin.math.sin
 
 object ToolbarGeometry {
+    // Keeps ceil() from rounding exact quarter turns up on cos/sin residue.
+    private const val ROTATION_EPSILON = 1e-6
+
     data class Extent(
         val width: Int,
         val height: Int,
     )
 
-    fun rotatedExtent(
+    fun rotatedExtentAt(
         width: Int,
         height: Int,
-        quarterTurns: Int,
+        degrees: Float,
     ): Extent {
         require(width >= 0 && height >= 0)
-        val turns = ((quarterTurns % 4) + 4) % 4
-        return if (turns % 2 == 0) {
-            Extent(width, height)
-        } else {
-            Extent(height, width)
-        }
-    }
-
-    fun projectedEnvelope(
-        width: Int,
-        height: Int,
-    ): Extent {
-        require(width >= 0 && height >= 0)
-        val diagonal = ceil(hypot(width.toDouble(), height.toDouble())).toInt()
+        val radians = Math.toRadians(degrees.toDouble())
+        val cosine = abs(cos(radians))
+        val sine = abs(sin(radians))
         return Extent(
-            width = maxOf(width, diagonal),
-            height = maxOf(height, diagonal),
+            width = ceil(width * cosine + height * sine - ROTATION_EPSILON).toInt(),
+            height = ceil(width * sine + height * cosine - ROTATION_EPSILON).toInt(),
         )
-    }
-
-    fun quarterTurnsFromRotation(degrees: Float): Int {
-        val normalized = ((degrees % 360f) + 360f) % 360f
-        return (((normalized + 45f) / 90f).toInt()) % 4
     }
 }

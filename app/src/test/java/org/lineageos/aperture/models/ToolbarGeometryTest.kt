@@ -6,58 +6,33 @@
 package org.lineageos.aperture.models
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ToolbarGeometryTest {
     @Test
-    fun evenQuarterTurnsPreserveDimensions() {
-        assertEquals(ToolbarGeometry.Extent(96, 60), ToolbarGeometry.rotatedExtent(96, 60, 0))
-        assertEquals(ToolbarGeometry.Extent(96, 60), ToolbarGeometry.rotatedExtent(96, 60, 2))
-        assertEquals(ToolbarGeometry.Extent(96, 60), ToolbarGeometry.rotatedExtent(96, 60, 4))
-    }
-
-    @Test
-    fun oddQuarterTurnsExchangeDimensions() {
-        assertEquals(ToolbarGeometry.Extent(60, 96), ToolbarGeometry.rotatedExtent(96, 60, 1))
-        assertEquals(ToolbarGeometry.Extent(60, 96), ToolbarGeometry.rotatedExtent(96, 60, 3))
-    }
-
-    @Test
-    fun negativeQuarterTurnsNormalize() {
-        assertEquals(ToolbarGeometry.Extent(60, 96), ToolbarGeometry.rotatedExtent(96, 60, -1))
-        assertEquals(ToolbarGeometry.Extent(96, 60), ToolbarGeometry.rotatedExtent(96, 60, -2))
-    }
-
-    @Test
-    fun quarterTurnReservesWideButtonHeight() {
-        val extent = ToolbarGeometry.rotatedExtent(96, 60, 1)
-        assertEquals(96, extent.height)
-        assertEquals(60, extent.width)
-    }
-
-    @Test
-    fun tallLabelReceivesHorizontalSeparation() {
-        val extent = ToolbarGeometry.rotatedExtent(96, 120, 1)
-        assertEquals(120, extent.width)
-        assertEquals(96, extent.height)
-    }
-
-    @Test
-    fun animationEnvelopeCoversIntermediateAngles() {
-        val envelope = ToolbarGeometry.projectedEnvelope(96, 60)
-        assertEquals(113, envelope.width)
-        assertEquals(113, envelope.height)
-        assertEquals(0, ToolbarGeometry.quarterTurnsFromRotation(0f))
-        assertEquals(1, ToolbarGeometry.quarterTurnsFromRotation(90f))
-        assertEquals(3, ToolbarGeometry.quarterTurnsFromRotation(270f))
-        assertEquals(1, ToolbarGeometry.quarterTurnsFromRotation(450f))
-    }
-
-    @Test
-    fun returningToPortraitRestoresBaseline() {
-        var extent = ToolbarGeometry.rotatedExtent(96, 60, 1)
-        assertEquals(96, extent.height)
-        extent = ToolbarGeometry.rotatedExtent(96, 60, 0)
-        assertEquals(60, extent.height)
+    fun animationTracksIntermediateAnglesWithoutOverReserving() {
+        assertEquals(
+            ToolbarGeometry.Extent(96, 60),
+            ToolbarGeometry.rotatedExtentAt(96, 60, 0f),
+        )
+        assertEquals(
+            ToolbarGeometry.Extent(60, 96),
+            ToolbarGeometry.rotatedExtentAt(96, 60, 90f),
+        )
+        assertEquals(
+            ToolbarGeometry.Extent(96, 60),
+            ToolbarGeometry.rotatedExtentAt(96, 60, 180f),
+        )
+        assertEquals(
+            ToolbarGeometry.Extent(60, 96),
+            ToolbarGeometry.rotatedExtentAt(96, 60, 270f),
+        )
+        val mid = ToolbarGeometry.rotatedExtentAt(96, 60, 45f)
+        assertEquals(111, mid.width)
+        assertEquals(111, mid.height)
+        val peak = ToolbarGeometry.rotatedExtentAt(96, 60, 32f)
+        assertEquals(114, peak.width)
+        assertTrue(peak.height < peak.width)
     }
 }
