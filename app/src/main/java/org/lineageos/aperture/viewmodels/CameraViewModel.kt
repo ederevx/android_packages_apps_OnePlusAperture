@@ -367,11 +367,15 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
         val recordingSlowMotion: Boolean,
     )
 
-    private data class AdjacentCameraSnapshot(
+    private data class PreparedMode(
+        val camera: Camera,
+    )
+
+    private data class PreparedModeSnapshot(
         val source: CameraConfiguration,
         val cameras: List<Camera>,
         val modes: List<CameraMode>,
-        val candidates: Map<CameraMode, Camera>,
+        val entries: Map<CameraMode, PreparedMode>,
     )
 
     private data class PrefetchInput(
@@ -381,7 +385,7 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
         val eligible: Boolean,
     )
 
-    private var adjacentCameraSnapshot: AdjacentCameraSnapshot? = null
+    private var preparedModeSnapshot: PreparedModeSnapshot? = null
 
     val availableCameraModes = combine(
         cameraRepository.cameras,
@@ -1305,15 +1309,15 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
                 ) { configuration, cameras, modes, eligible ->
                     PrefetchInput(configuration, cameras, modes, eligible)
                 }.collectLatest { input ->
-                    adjacentCameraSnapshot = null
+                    preparedModeSnapshot = null
 
                     if (!input.eligible || input.source.cameraMode == CameraMode.SLOW_MOTION) {
                         return@collectLatest
                     }
 
-                    val snapshot = try {
+                    val prepared = try {
                         withContext(Dispatchers.IO) {
-                            prepareAdjacentCameras(
+                            prepareModes(
                                 input.source,
                                 input.cameras,
                                 input.modes,
@@ -1322,7 +1326,7 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
                     } catch (e: kotlin.coroutines.cancellation.CancellationException) {
                         throw e
                     } catch (e: Exception) {
-                        Log.w(LOG_TAG, "Unable to prepare adjacent cameras", e)
+                        Log.w(LOG_TAG, "Unable to prepare mode candidates", e)
                         null
                     } ?: return@collectLatest
 
@@ -1330,10 +1334,15 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
                         availableCameraModes.value == input.modes &&
                         cameraRepository.cameras.replayCache.lastOrNull() === input.cameras
                     ) {
-                        adjacentCameraSnapshot = snapshot
+                        preparedModeSnapshot = PreparedModeSnapshot(
+                            source = input.source,
+                            cameras = input.cameras,
+                            modes = input.modes,
+                            entries = prepared,
+                        )
                         Log.d(
                             LOG_TAG,
-                            "Prepared adjacent camera candidates: ${snapshot.candidates.keys}",
+                            "Prepared mode candidates: ${prepared.keys}",
                         )
                     }
                 }
@@ -1640,11 +1649,6 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
             null
         }
 
-        if (activeSlowMotionSession == null && configuration.cameraMode == CameraMode.SLOW_MOTION) {
-            emitEvent(Event.SlowMotionError)
-            return
-        }
-
         // Disallow state changes while we are about to prepare for recording video
         cameraState.value = CameraState.PRE_RECORDING_VIDEO
 
@@ -1681,10 +1685,6 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
                 ) {
                     return@launch
                 }
-                if (activeSlowMotionSession == null && configuration.cameraMode == CameraMode.SLOW_MOTION) {
-                    return@launch
-                }
-
                 val newLifetime = RecordingLifetime(
                     generation = generation,
                     isSlowMotion = activeSlowMotionSession != null,
@@ -2220,14 +2220,15 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
                     it.supportsCameraMode(cameraMode)
             }
 
-            val preparedCamera = adjacentCameraSnapshot
+            val preparedCamera = preparedModeSnapshot
                 ?.takeIf {
                     it.source === currentConfiguration &&
                         it.modes == availableCameraModes.value &&
                         cameraRepository.cameras.replayCache.lastOrNull() === it.cameras
                 }
-                ?.candidates
+                ?.entries
                 ?.get(cameraMode)
+                ?.camera
                 ?.takeIf { candidate ->
                     candidate.supportsCameraMode(cameraMode) &&
                         cameraRepository.cameras.replayCache.lastOrNull()
@@ -2862,33 +2863,31 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
         _event.emit(event)
     }
 
-    private fun prepareAdjacentCameras(
+    private fun prepareModes(
         source: CameraConfiguration,
         cameras: List<Camera>,
         modes: List<CameraMode>,
-    ): AdjacentCameraSnapshot? {
+    ): Map<CameraMode, PreparedMode>? {
         if (source.cameraMode !in modes) {
             return null
         }
 
-        val candidates = buildMap<CameraMode, Camera>(2) {
-            for (mode in FlashRouting.adjacentModes(modes, source.cameraMode)) {
+        return buildMap(modes.size) {
+            for (mode in modes) {
                 val camera = resolveCompatibleCamera(
                     cameras = cameras,
                     cameraMode = mode,
                     cameraFacing = source.camera.cameraFacing,
                     preferredCamera = source.camera,
                 ) ?: continue
-                put(mode, camera)
+                put(
+                    mode,
+                    PreparedMode(
+                        camera = camera,
+                    ),
+                )
             }
         }
-
-        return AdjacentCameraSnapshot(
-            source = source,
-            cameras = cameras,
-            modes = modes,
-            candidates = candidates,
-        )
     }
 
     private fun resolveCompatibleCamera(

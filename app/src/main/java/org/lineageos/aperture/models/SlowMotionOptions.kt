@@ -9,7 +9,6 @@ import org.lineageos.aperture.ext.next
 
 object SlowMotionOptions {
     data class ToolbarAvailability(
-        val active: Boolean,
         val qualityEnabled: Boolean,
         val frameRateEnabled: Boolean,
         val binding: Boolean,
@@ -44,14 +43,12 @@ object SlowMotionOptions {
     ): ToolbarAvailability {
         if (!activeSession) {
             return ToolbarAvailability(
-                active = false,
                 qualityEnabled = false,
                 frameRateEnabled = false,
                 binding = true,
             )
         }
         return ToolbarAvailability(
-            active = true,
             qualityEnabled = editable && qualityChoiceCount > 1,
             frameRateEnabled = editable && frameRateChoiceCount > 1,
             binding = false,
