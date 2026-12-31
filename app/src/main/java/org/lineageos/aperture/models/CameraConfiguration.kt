@@ -98,6 +98,8 @@ sealed interface CameraConfiguration {
      * @param videoDynamicRange The [VideoDynamicRange] to use
      * @param videoMirrorMode The [VideoMirrorMode] to use
      * @param enableVideoStabilization Whether to enable video stabilization or not
+     * @param slowMotionProfile The selected validated slow-motion profile, or null for automatic
+     *   selection in slow motion and ordinary Video mode
      */
     data class Video(
         override val camera: Camera,
@@ -108,9 +110,11 @@ sealed interface CameraConfiguration {
         val videoDynamicRange: VideoDynamicRange,
         val videoMirrorMode: VideoMirrorMode,
         val enableVideoStabilization: Boolean,
+        val slowMotionProfile: SlowMotionProfile? = null,
     ) : CameraConfiguration {
         init {
             require(cameraMode.isVideo)
+            require(slowMotionProfile == null || cameraMode == CameraMode.SLOW_MOTION)
         }
 
         override val extensionMode = ExtensionMode.NONE

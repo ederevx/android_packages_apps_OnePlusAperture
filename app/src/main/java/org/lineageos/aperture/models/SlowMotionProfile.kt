@@ -21,6 +21,14 @@ data class SlowMotionProfile(
     val size: Size,
     val frameRateRange: Range<Int>,
 ) {
+    val captureFrameRate: Int
+        get() = frameRateRange.upper
+
+    init {
+        require(frameRateRange.lower == frameRateRange.upper)
+        require(frameRateRange.upper == CAPTURE_FRAME_RATE)
+    }
+
     companion object {
         // Slow motion requires a fixed 120 fps capture stream for quarter-speed playback.
         private const val CAPTURE_FRAME_RATE = 120

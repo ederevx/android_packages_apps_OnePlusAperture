@@ -40,6 +40,9 @@ class SlowMotionSession private constructor(
     private var boundCamera: Camera? = null
     private var tearingDown = false
 
+    var supportedProfiles: List<SlowMotionProfile> = emptyList()
+        private set
+
     fun attachPreview(surfaceProvider: Preview.SurfaceProvider) {
         preview.setSurfaceProvider(surfaceProvider)
     }
@@ -110,16 +113,29 @@ class SlowMotionSession private constructor(
             cameraInfo: CameraInfo,
             profiles: List<SlowMotionProfile>,
             targetRotation: Int,
+            requestedProfile: SlowMotionProfile? = null,
         ): SlowMotionSession? {
-            for (profile in profiles) {
+            val supportedProfiles = ArrayList<SlowMotionProfile>(profiles.size)
+            var selectedSession: SlowMotionSession? = null
+
+            for (profile in profiles.distinct()) {
                 try {
                     val session = createCandidate(profile, targetRotation)
                     val supportedFrameRateRanges =
                         cameraInfo.getSupportedFrameRateRanges(session.config)
-                    if (supportedFrameRateRanges.any { it == profile.frameRateRange } &&
-                        cameraInfo.isSessionConfigSupported(session.config)
+
+                    if (profile.frameRateRange !in supportedFrameRateRanges ||
+                        !cameraInfo.isSessionConfigSupported(session.config)
                     ) {
-                        return session
+                        continue
+                    }
+
+                    supportedProfiles.add(profile)
+
+                    if (profile == requestedProfile ||
+                        (requestedProfile == null && selectedSession == null)
+                    ) {
+                        selectedSession = session
                     }
                 } catch (e: IllegalArgumentException) {
                     logCandidateFailure(profile, e)
@@ -127,7 +143,10 @@ class SlowMotionSession private constructor(
                     logCandidateFailure(profile, e)
                 }
             }
-            return null
+
+            return selectedSession?.also {
+                it.supportedProfiles = supportedProfiles.toList()
+            }
         }
 
         private fun createCandidate(
