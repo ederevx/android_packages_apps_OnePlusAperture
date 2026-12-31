@@ -144,6 +144,7 @@ import org.lineageos.aperture.models.GridMode
 import org.lineageos.aperture.models.HardwareKey
 import org.lineageos.aperture.models.ManualControlPresets
 import org.lineageos.aperture.models.ManualControls
+import org.lineageos.aperture.models.ModeChrome
 import org.lineageos.aperture.models.ModeFade
 import org.lineageos.aperture.models.ModeFadeSequencer
 import org.lineageos.aperture.models.PreparedModeCatalog
@@ -268,23 +269,30 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
     }
 
     /**
-     * Views owned by the camera mode. They fade out, get their new content and fade back in.
-     * The mode selector, the shutter and the gallery stay untouched and interactive.
+     * Camera mode owned controls that pop in or out on a mode switch.
      */
     private val modeChromeViews by lazy {
-        listOf(
-            secondaryTopBarLayout,
-            secondaryBottomBarLayout,
-            proOptionsButton,
-            proDropdownContainer,
-            proDropdownBackground,
-            flipCameraButton,
+        mapOf(
+            ModeChrome.PRO_BUTTON to proButton,
+            ModeChrome.GOOGLE_LENS_BUTTON to googleLensButton,
+            ModeChrome.LENS_SELECTOR to lensSelectorLayout,
+            ModeChrome.FLIP_CAMERA_BUTTON to flipCameraButton,
+            ModeChrome.ASPECT_RATIO_BUTTON to aspectRatioButton,
+            ModeChrome.EFFECT_BUTTON to effectButton,
+            ModeChrome.VIDEO_QUALITY_BUTTON to videoQualityButton,
+            ModeChrome.VIDEO_FRAME_RATE_BUTTON to videoFrameRateButton,
+            ModeChrome.VIDEO_DYNAMIC_RANGE_BUTTON to videoDynamicRangeButton,
+            ModeChrome.MIC_BUTTON to micButton,
+            ModeChrome.TIMER_BUTTON to timerButton,
+            ModeChrome.GRID_BUTTON to gridButton,
+            ModeChrome.SETTINGS_BUTTON to settingsButton,
         )
     }
 
     private val modeFadeSequencer = ModeFadeSequencer()
     private var modeChromeAnimator: ValueAnimator? = null
     private var pendingModeChrome: (() -> Unit)? = null
+    private var modeChromeTargets: List<View> = emptyList()
     private var modeChromeAlpha = 1f
     private var appliedCameraMode: CameraMode? = null
     private var previewStreaming = false
@@ -1177,6 +1185,9 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                 cameraModeSelectorLayout.isVisible = true
                 cameraModeSelectorLayout.setCurrentCameraMode(cameraMode)
 
+                // Update primary bar buttons
+                shutterButton.isInvisible = cameraMode == CameraMode.QR
+
                 applyCameraModeChrome(cameraMode)
             }
         }
@@ -2050,8 +2061,8 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
     }
 
     /**
-     * Apply the UI owned by [cameraMode], fading the mode chrome out and back in when the
-     * camera mode actually changed.
+     * Apply the UI owned by [cameraMode], fading the controls that visibly change on the
+     * switch. Switches that only reshuffle options palette controls are applied straight away.
      */
     private fun applyCameraModeChrome(cameraMode: CameraMode) {
         val previousMode = appliedCameraMode
@@ -2064,32 +2075,40 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
             // Update secondary bottom bar buttons
             googleLensButton.isVisible = cameraMode == CameraMode.QR && isGoogleLensAvailable
 
-            // Update primary bar buttons
-            shutterButton.isInvisible = cameraMode == CameraMode.QR
-
             // Hand the incoming mode to the mode driven toolbars
             displayedCameraMode.value = cameraMode
         }
 
-        val fade = previousMode != null &&
-                previousMode != cameraMode &&
-                previewStreaming &&
-                lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
-
-        if (fade) {
-            startModeChromeFade(apply)
-        } else {
+        val fromMode = previousMode?.takeIf { it != cameraMode }
+        if (fromMode == null ||
+            !ModeChrome.hasVisibleChange(fromMode, cameraMode) ||
+            !previewStreaming ||
+            !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+        ) {
             snapModeChrome(apply)
-        }
-    }
-
-    private fun startModeChromeFade(apply: () -> Unit) {
-        pendingModeChrome = apply
-        if (!modeFadeSequencer.requestFadeOut()) {
-            // A fade out is already running, the newest content is applied at its end
             return
         }
 
+        startModeChromeFade(
+            ModeChrome.changed(fromMode, cameraMode).mapNotNull { chrome ->
+                modeChromeViews[chrome]
+            },
+            apply,
+        )
+    }
+
+    private fun startModeChromeFade(
+        targets: List<View>,
+        apply: () -> Unit,
+    ) {
+        pendingModeChrome = apply
+        if (!modeFadeSequencer.requestFadeOut()) {
+            // A fade out is already running: keep its targets and only replace the content
+            setModeChromeTargets((modeChromeTargets + targets).distinct())
+            return
+        }
+
+        setModeChromeTargets(targets)
         animateModeChrome(
             target = 0f,
             durationMs = ModeFade.FADE_OUT_DURATION_MS,
@@ -2133,6 +2152,17 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         pendingModeChrome = null
         modeFadeSequencer.abort()
         setModeChromeAlpha(1f)
+        modeChromeTargets = emptyList()
+    }
+
+    /**
+     * Replace the views taking part in the running transition. Views entering the set pick up
+     * the current animation alpha, views leaving it are restored so none is left translucent.
+     */
+    private fun setModeChromeTargets(targets: List<View>) {
+        modeChromeTargets.filter { it !in targets }.forEach { it.alpha = 1f }
+        modeChromeTargets = targets
+        setModeChromeAlpha(modeChromeAlpha)
     }
 
     private fun animateModeChrome(
@@ -2175,7 +2205,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
 
     private fun setModeChromeAlpha(alpha: Float) {
         modeChromeAlpha = alpha
-        modeChromeViews.forEach { it.alpha = alpha }
+        modeChromeTargets.forEach { it.alpha = alpha }
     }
 
     private fun startShutterAnimation(shutterAnimation: ShutterAnimation) {
