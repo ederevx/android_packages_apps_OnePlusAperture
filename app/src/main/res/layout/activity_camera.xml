@@ -173,11 +173,11 @@
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintStart_toStartOf="parent">
 
-        <LinearLayout
+        <org.lineageos.aperture.ui.views.AdaptiveToolbarRow
             android:id="@+id/secondaryTopBarButtons"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:gravity="top|center"
+            android:gravity="center"
             android:orientation="horizontal"
             android:paddingVertical="8dp">
 
@@ -250,7 +250,7 @@
                 android:layout_width="16dp"
                 android:layout_height="match_parent" />
 
-        </LinearLayout>
+        </org.lineageos.aperture.ui.views.AdaptiveToolbarRow>
 
     </HorizontalScrollView>
 
@@ -274,11 +274,11 @@
             android:fillViewport="true"
             android:scrollbars="none">
 
-            <LinearLayout
+            <org.lineageos.aperture.ui.views.AdaptiveToolbarRow
                 android:id="@+id/proTopBarButtons"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:gravity="top|center"
+                android:gravity="center"
                 android:orientation="horizontal"
                 android:paddingVertical="8dp">
 
@@ -318,7 +318,7 @@
                     android:layout_width="16dp"
                     android:layout_height="match_parent" />
 
-            </LinearLayout>
+            </org.lineageos.aperture.ui.views.AdaptiveToolbarRow>
         </HorizontalScrollView>
     </FrameLayout>
 

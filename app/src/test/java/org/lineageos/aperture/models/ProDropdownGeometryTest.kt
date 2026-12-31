@@ -126,4 +126,46 @@ class ProDropdownGeometryTest {
         )
         assertEquals(150, clearance)
     }
+
+    @Test
+    fun increasedRowHeightMovesTriggerAndBackground() {
+        val closed = ProDropdownGeometry.layout(0f, 28, 120)
+        val half = ProDropdownGeometry.layout(0.5f, 28, 120)
+        val open = ProDropdownGeometry.layout(1f, 28, 120)
+
+        assertEquals(0f, closed.triggerTranslationY)
+        assertEquals(-120f, closed.rowTranslationY)
+        assertEquals(60f, half.triggerTranslationY)
+        assertEquals(88f, half.iconTop)
+        assertEquals(88, half.backgroundBottom)
+        assertEquals(120f, open.triggerTranslationY)
+        assertEquals(148f, open.iconTop)
+        assertEquals(148, open.backgroundBottom)
+    }
+
+    @Test
+    fun tallerRowIntersectsIslandAndRaisesClearance() {
+        val clearance = ProDropdownGeometry.clearance(
+            safeInsetTop = 20,
+            gap = 10,
+            finderWidth = 1000,
+            safeInsetLeft = 0,
+            safeInsetRight = 0,
+            triggerSize = 48,
+            rowHeight = 140,
+            island = ProDropdownGeometry.Bounds(0, 100, 100, 120),
+        )
+        assertEquals(140, clearance)
+    }
+
+    @Test
+    fun zeroHeightInitialMeasurementIsRecomputedOnLayout() {
+        val zero = ProDropdownGeometry.layout(1f, 28, 0)
+        val measured = ProDropdownGeometry.layout(1f, 28, 96)
+
+        assertEquals(0f, zero.triggerTranslationY)
+        assertEquals(28, zero.backgroundBottom)
+        assertEquals(96f, measured.triggerTranslationY)
+        assertEquals(124, measured.backgroundBottom)
+    }
 }
