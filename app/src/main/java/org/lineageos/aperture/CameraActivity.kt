@@ -2061,6 +2061,20 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
     }
 
     /**
+     * Views the mode chrome fade drives for [chrome]. The Pro toolbar is a single piece of
+     * chrome made of several views.
+     */
+    private fun modeChromeFadeTargets(chrome: ModeChrome): List<View> = when (chrome) {
+        ModeChrome.PRO_TOOLBAR -> listOf(
+            proDropdownBackground,
+            proDropdownContainer,
+            proOptionsButton,
+        )
+
+        else -> listOfNotNull(modeChromeViews[chrome])
+    }
+
+    /**
      * Apply the UI owned by [cameraMode], fading the controls that visibly change on the
      * switch. Switches that only reshuffle options palette controls are applied straight away.
      */
@@ -2090,9 +2104,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         }
 
         startModeChromeFade(
-            ModeChrome.changed(fromMode, cameraMode).mapNotNull { chrome ->
-                modeChromeViews[chrome]
-            },
+            ModeChrome.changed(fromMode, cameraMode).flatMap(::modeChromeFadeTargets),
             apply,
         )
     }

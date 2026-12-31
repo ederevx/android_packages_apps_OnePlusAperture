@@ -8,8 +8,9 @@ package org.lineageos.aperture.models
 /**
  * Camera mode owned controls that pop in or out on a mode switch.
  *
- * Controls that already animate (the options palette, the Pro drop down, the shutter morph and
- * the mode selector) are deliberately not part of this set.
+ * Controls that animate themselves (the options palette, the shutter morph and the mode
+ * selector) are deliberately not part of this set. The Pro drop down keeps its own expand and
+ * collapse animation while open, but the chrome it is made of is faded with the mode switch.
  *
  * @param inOptionsPalette Whether the control only ever shows up inside the options palette,
  *   which a mode switch closes anyway, and therefore never makes a switch visible on its own
@@ -19,6 +20,7 @@ enum class ModeChrome(val inOptionsPalette: Boolean) {
     GOOGLE_LENS_BUTTON(false),
     LENS_SELECTOR(false),
     FLIP_CAMERA_BUTTON(false),
+    PRO_TOOLBAR(false),
     ASPECT_RATIO_BUTTON(true),
     EFFECT_BUTTON(true),
     VIDEO_QUALITY_BUTTON(true),
@@ -43,6 +45,7 @@ enum class ModeChrome(val inOptionsPalette: Boolean) {
                 if (mode == CameraMode.QR) add(GOOGLE_LENS_BUTTON)
                 if (spec.showLensSelector) add(LENS_SELECTOR)
                 if (spec.showFlipCamera) add(FLIP_CAMERA_BUTTON)
+                if (spec.showProOptions) add(PRO_TOOLBAR)
                 if (spec.showAspectRatio) add(ASPECT_RATIO_BUTTON)
                 if (mode == CameraMode.PHOTO) add(EFFECT_BUTTON)
                 if (spec.showVideoControls) {

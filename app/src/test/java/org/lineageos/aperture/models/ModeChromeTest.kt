@@ -35,11 +35,35 @@ class ModeChromeTest {
     }
 
     @Test
-    fun proDiffersFromPhotoOnlyByTheEffectButton() {
+    fun proDiffersFromPhotoByTheEffectButtonAndProToolbar() {
         assertEquals(
-            setOf(ModeChrome.EFFECT_BUTTON),
+            setOf(ModeChrome.EFFECT_BUTTON, ModeChrome.PRO_TOOLBAR),
             ModeChrome.changed(CameraMode.PRO, CameraMode.PHOTO),
         )
+    }
+
+    @Test
+    fun onlyProOwnsTheProToolbar() {
+        assertTrue(ModeChrome.PRO_TOOLBAR in ModeChrome.visibleIn(CameraMode.PRO))
+        for (mode in CameraMode.entries) {
+            if (mode == CameraMode.PRO) {
+                continue
+            }
+            assertFalse(ModeChrome.PRO_TOOLBAR in ModeChrome.visibleIn(mode))
+        }
+    }
+
+    @Test
+    fun everySwitchToOrFromProFades() {
+        for (mode in CameraMode.entries) {
+            if (mode == CameraMode.PRO) {
+                continue
+            }
+            assertTrue(ModeChrome.PRO_TOOLBAR in ModeChrome.changed(CameraMode.PRO, mode))
+            assertTrue(ModeChrome.PRO_TOOLBAR in ModeChrome.changed(mode, CameraMode.PRO))
+            assertTrue(ModeChrome.hasVisibleChange(CameraMode.PRO, mode))
+            assertTrue(ModeChrome.hasVisibleChange(mode, CameraMode.PRO))
+        }
     }
 
     @Test
@@ -81,8 +105,6 @@ class ModeChromeTest {
     fun switchesThatOnlyReshuffleTheOptionsPaletteAreAppliedWithoutAFade() {
         assertFalse(ModeChrome.hasVisibleChange(CameraMode.PHOTO, CameraMode.VIDEO))
         assertFalse(ModeChrome.hasVisibleChange(CameraMode.VIDEO, CameraMode.PHOTO))
-        assertFalse(ModeChrome.hasVisibleChange(CameraMode.PRO, CameraMode.PHOTO))
-        assertFalse(ModeChrome.hasVisibleChange(CameraMode.PHOTO, CameraMode.PRO))
     }
 
     @Test
@@ -111,13 +133,14 @@ class ModeChromeTest {
     }
 
     @Test
-    fun onlyBottomBarAndPrimaryBarChromeSitsOutsideTheOptionsPalette() {
+    fun onlyBottomBarPrimaryBarAndProToolbarSitOutsideTheOptionsPalette() {
         assertEquals(
             setOf(
                 ModeChrome.PRO_BUTTON,
                 ModeChrome.GOOGLE_LENS_BUTTON,
                 ModeChrome.LENS_SELECTOR,
                 ModeChrome.FLIP_CAMERA_BUTTON,
+                ModeChrome.PRO_TOOLBAR,
             ),
             ModeChrome.entries.filter { !it.inOptionsPalette }.toSet(),
         )
