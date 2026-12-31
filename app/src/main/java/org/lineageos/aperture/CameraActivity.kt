@@ -5,6 +5,9 @@
 
 package org.lineageos.aperture
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
+import android.animation.TimeInterpolator
 import android.animation.ValueAnimator
 import android.app.KeyguardManager
 import android.content.ClipData
@@ -34,6 +37,8 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.animation.AccelerateInterpolator
+import android.view.animation.DecelerateInterpolator
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.HorizontalScrollView
@@ -98,6 +103,7 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
@@ -138,6 +144,8 @@ import org.lineageos.aperture.models.GridMode
 import org.lineageos.aperture.models.HardwareKey
 import org.lineageos.aperture.models.ManualControlPresets
 import org.lineageos.aperture.models.ManualControls
+import org.lineageos.aperture.models.ModeFade
+import org.lineageos.aperture.models.ModeFadeSequencer
 import org.lineageos.aperture.models.PreparedModeCatalog
 import org.lineageos.aperture.models.MediaType
 import org.lineageos.aperture.models.Permission
@@ -247,6 +255,39 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
     private var galleryButtonUri: Uri? = null
 
     private var wasSlowMotionRecording = false
+
+    /**
+     * Camera mode the mode owned UI currently displays.
+     *
+     * Mode driven toolbars follow this instead of [CameraViewModel.cameraMode] so the incoming
+     * mode content lands while the mode chrome is fully transparent.
+     */
+    private val displayedCameraMode by lazy {
+        MutableStateFlow(viewModel.cameraMode.value)
+    }
+
+    /**
+     * Views owned by the camera mode. They fade out, get their new content and fade back in.
+     * The mode selector, the shutter and the gallery stay untouched and interactive.
+     */
+    private val modeChromeViews by lazy {
+        listOf(
+            secondaryTopBarLayout,
+            secondaryBottomBarLayout,
+            proOptionsButton,
+            proDropdownContainer,
+            proDropdownBackground,
+            flipCameraButton,
+        )
+    }
+
+    private val modeFadeSequencer = ModeFadeSequencer()
+    private var modeChromeAnimator: ValueAnimator? = null
+    private var pendingModeChrome: (() -> Unit)? = null
+    private var modeChromeAlpha = 1f
+    private var appliedCameraMode: CameraMode? = null
+    private var previewStreaming = false
+    private var previewBlurAnimator: ValueAnimator? = null
 
     private data class ManualToolbarSnapshot(
         val cameraMode: CameraMode,
@@ -699,12 +740,18 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         viewFinder.previewStreamState.observe(this) {
             when (it) {
                 PreviewView.StreamState.STREAMING -> {
-                    // Show grid
-                    gridView.alpha = 1f
-                    gridView.previewView = viewFinder
+                    previewStreaming = true
 
-                    // Hide preview blur
-                    previewBlurView.isVisible = false
+                    // Reveal the freshly bound preview
+                    hidePreviewBlur()
+
+                    // Show grid in step with the preview reveal
+                    gridView.animate().cancel()
+                    gridView.animate()
+                        .alpha(1f)
+                        .setDuration(ModeFade.FADE_IN_DURATION_MS)
+                        .start()
+                    gridView.previewView = viewFinder
 
                     // Issue capture if requested via assistant
                     if ((launchedViaVoiceIntent || assistantIntent?.cameraOpenOnly != null)
@@ -895,6 +942,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
     }
 
     override fun onStop() {
+        cancelModeChromeFade()
         setOpenOptionsToolbar(null, animate = false)
         if (viewModel.isSlowMotionOwned) {
             viewModel.interruptSlowMotion()
@@ -1124,18 +1172,11 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
 
         launch {
             viewModel.cameraMode.collectLatest { cameraMode ->
-                // Hide secondary top bar and configure its mode-specific buttons
-                configureOptionsToolbar(cameraMode)
-
-                // Update secondary bottom bar buttons
-                googleLensButton.isVisible = cameraMode == CameraMode.QR && isGoogleLensAvailable
-
-                // Update primary bar buttons
-                shutterButton.isInvisible = cameraMode == CameraMode.QR
-
-                // Update camera mode selector
+                // Update camera mode selector: it stays visible and interactive during the fade
                 cameraModeSelectorLayout.isVisible = true
                 cameraModeSelectorLayout.setCurrentCameraMode(cameraMode)
+
+                applyCameraModeChrome(cameraMode)
             }
         }
 
@@ -1337,20 +1378,26 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         }
 
         launch {
-            viewModel.isSlowMotionActive.collectLatest { isSlowMotionActive ->
-                if (isSlowMotionActive) {
-                    secondaryTopBarLayout.isVisible = false
-                    setOpenOptionsToolbar(null, animate = false)
-                    proOptionsButton.isVisible = false
-                    proDropdownContainer.visibility = View.GONE
-                    proDropdownBackground.visibility = View.GONE
-                    handler.removeMessages(MSG_HIDE_ZOOM_SLIDER)
-                    handler.removeMessages(MSG_HIDE_FOCUS_RING)
-                    handler.removeMessages(MSG_HIDE_EXPOSURE_SLIDER)
-                    zoomLevel.isVisible = false
-                    viewFinderFocus.isVisible = false
-                    exposureLevel.isVisible = false
+            combine(
+                viewModel.isSlowMotionActive,
+                displayedCameraMode,
+            ) { isSlowMotionActive, cameraMode ->
+                isSlowMotionActive && cameraMode == CameraMode.SLOW_MOTION
+            }.collectLatest { slowMotionOwned ->
+                if (!slowMotionOwned) {
+                    return@collectLatest
                 }
+                secondaryTopBarLayout.isVisible = false
+                setOpenOptionsToolbar(null, animate = false)
+                proOptionsButton.isVisible = false
+                proDropdownContainer.visibility = View.GONE
+                proDropdownBackground.visibility = View.GONE
+                handler.removeMessages(MSG_HIDE_ZOOM_SLIDER)
+                handler.removeMessages(MSG_HIDE_FOCUS_RING)
+                handler.removeMessages(MSG_HIDE_EXPOSURE_SLIDER)
+                zoomLevel.isVisible = false
+                viewFinderFocus.isVisible = false
+                exposureLevel.isVisible = false
             }
         }
 
@@ -1472,7 +1519,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         launch {
             combine(
                 viewModel.timerMode,
-                viewModel.cameraMode,
+                displayedCameraMode,
             ) { timerMode, mode ->
                 if (mode == CameraMode.SLOW_MOTION) TimerMode.OFF else timerMode
             }.collectLatest { effectiveTimer ->
@@ -1677,7 +1724,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
 
         launch {
             combine(
-                viewModel.cameraMode,
+                displayedCameraMode,
                 viewModel.isPhotoEffectButtonVisible,
             ) { mode, available ->
                 mode == CameraMode.PHOTO && available
@@ -1730,7 +1777,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         launch {
             combine(
                 viewModel.videoToolbarState,
-                viewModel.cameraMode,
+                displayedCameraMode,
             ) { state, mode -> state to mode }.collectLatest { (state, mode) ->
                 val videoVisible = mode.isVideo
                 videoQualityButton.isVisible = videoVisible
@@ -1764,7 +1811,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         launch {
             combine(
                 viewModel.videoDynamicRange,
-                viewModel.cameraMode,
+                displayedCameraMode,
             ) { dynamicRange, mode ->
                 if (mode == CameraMode.SLOW_MOTION) VideoDynamicRange.SDR else dynamicRange
             }.collectLatest { videoDynamicRange ->
@@ -1804,7 +1851,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         launch {
             combine(
                 viewModel.videoMicMode,
-                viewModel.cameraMode,
+                displayedCameraMode,
             ) { micMode, mode ->
                 mode != CameraMode.SLOW_MOTION && micMode
             }.collectLatest { videoMicMode ->
@@ -1891,7 +1938,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         launch {
             combine(
                 viewModel.canFlipCamera,
-                viewModel.cameraMode,
+                displayedCameraMode,
             ) { canFlipCamera, cameraMode ->
                 canFlipCamera && modeToolbarSpecs.getValue(cameraMode).showFlipCamera
             }.collectLatest { showFlipCamera ->
@@ -1942,6 +1989,192 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                 initialized = true
             }
         }
+    }
+
+    /**
+     * Cover the viewfinder with the blurred snapshot while the camera is binding.
+     * This is a hard cut on purpose: the preview surface goes black as soon as the
+     * controller unbinds, so the cover has to be opaque before that happens.
+     */
+    private fun showPreviewBlur() {
+        cancelPreviewBlurAnimator()
+        previewBlurView.freeze()
+        previewBlurView.isVisible = true
+        previewBlurView.alpha = 1f
+    }
+
+    /**
+     * Fade the blurred snapshot out, revealing the freshly bound preview.
+     */
+    private fun hidePreviewBlur() {
+        cancelPreviewBlurAnimator()
+        if (!previewBlurView.isVisible) {
+            return
+        }
+
+        val startAlpha = previewBlurView.alpha
+        if (startAlpha <= 0f) {
+            previewBlurView.isVisible = false
+            return
+        }
+
+        val animator = ValueAnimator.ofFloat(startAlpha, 0f).apply {
+            duration = (ModeFade.FADE_IN_DURATION_MS * startAlpha)
+                .roundToLong()
+                .coerceAtLeast(1L)
+            interpolator = DecelerateInterpolator()
+            addUpdateListener { previewBlurView.alpha = it.animatedValue as Float }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    if (previewBlurAnimator !== animation) {
+                        return
+                    }
+                    previewBlurAnimator = null
+                    previewBlurView.alpha = 0f
+                    previewBlurView.isVisible = false
+                }
+            })
+        }
+
+        previewBlurAnimator = animator
+        animator.start()
+    }
+
+    private fun cancelPreviewBlurAnimator() {
+        // Clear the field first so the cancelled animator's end callback is ignored.
+        previewBlurAnimator?.let {
+            previewBlurAnimator = null
+            it.cancel()
+        }
+    }
+
+    /**
+     * Apply the UI owned by [cameraMode], fading the mode chrome out and back in when the
+     * camera mode actually changed.
+     */
+    private fun applyCameraModeChrome(cameraMode: CameraMode) {
+        val previousMode = appliedCameraMode
+        appliedCameraMode = cameraMode
+
+        val apply = {
+            // Hide secondary top bar and configure its mode-specific buttons
+            configureOptionsToolbar(cameraMode)
+
+            // Update secondary bottom bar buttons
+            googleLensButton.isVisible = cameraMode == CameraMode.QR && isGoogleLensAvailable
+
+            // Update primary bar buttons
+            shutterButton.isInvisible = cameraMode == CameraMode.QR
+
+            // Hand the incoming mode to the mode driven toolbars
+            displayedCameraMode.value = cameraMode
+        }
+
+        val fade = previousMode != null &&
+                previousMode != cameraMode &&
+                previewStreaming &&
+                lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+
+        if (fade) {
+            startModeChromeFade(apply)
+        } else {
+            snapModeChrome(apply)
+        }
+    }
+
+    private fun startModeChromeFade(apply: () -> Unit) {
+        pendingModeChrome = apply
+        if (!modeFadeSequencer.requestFadeOut()) {
+            // A fade out is already running, the newest content is applied at its end
+            return
+        }
+
+        animateModeChrome(
+            target = 0f,
+            durationMs = ModeFade.FADE_OUT_DURATION_MS,
+            interpolator = AccelerateInterpolator(),
+            onEnd = ::onModeChromeFadedOut,
+        )
+    }
+
+    private fun onModeChromeFadedOut() {
+        if (!modeFadeSequencer.onFadedOut()) {
+            return
+        }
+
+        val apply = pendingModeChrome
+        pendingModeChrome = null
+        apply?.invoke()
+
+        animateModeChrome(
+            target = 1f,
+            durationMs = ModeFade.FADE_IN_DURATION_MS,
+            interpolator = DecelerateInterpolator(),
+            onEnd = ::onModeChromeFadedIn,
+        )
+    }
+
+    private fun onModeChromeFadedIn() {
+        modeFadeSequencer.onFadedIn()
+        setModeChromeAlpha(1f)
+    }
+
+    private fun snapModeChrome(apply: () -> Unit) {
+        cancelModeChromeFade()
+        apply()
+    }
+
+    private fun cancelModeChromeFade() {
+        modeChromeAnimator?.let {
+            modeChromeAnimator = null
+            it.cancel()
+        }
+        pendingModeChrome = null
+        modeFadeSequencer.abort()
+        setModeChromeAlpha(1f)
+    }
+
+    private fun animateModeChrome(
+        target: Float,
+        durationMs: Long,
+        interpolator: TimeInterpolator,
+        onEnd: () -> Unit,
+    ) {
+        modeChromeAnimator?.let {
+            modeChromeAnimator = null
+            it.cancel()
+        }
+
+        val start = modeChromeAlpha
+        if (start == target) {
+            setModeChromeAlpha(target)
+            onEnd()
+            return
+        }
+
+        val animator = ValueAnimator.ofFloat(start, target).apply {
+            duration = durationMs
+            this.interpolator = interpolator
+            addUpdateListener { setModeChromeAlpha(it.animatedValue as Float) }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    if (modeChromeAnimator !== animation) {
+                        return
+                    }
+                    modeChromeAnimator = null
+                    setModeChromeAlpha(target)
+                    onEnd()
+                }
+            })
+        }
+
+        modeChromeAnimator = animator
+        animator.start()
+    }
+
+    private fun setModeChromeAlpha(alpha: Float) {
+        modeChromeAlpha = alpha
+        modeChromeViews.forEach { it.alpha = alpha }
     }
 
     private fun startShutterAnimation(shutterAnimation: ShutterAnimation) {
@@ -2149,13 +2382,13 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         }
 
         // Show blurred preview
-        previewBlurView.freeze()
-        previewBlurView.isVisible = true
+        showPreviewBlur()
 
         // Unbind previous use cases
         viewModel.cameraController.unbind()
 
         // Hide grid until preview is ready
+        gridView.animate().cancel()
         gridView.alpha = 0f
 
         // If the current camera doesn't support the selected camera mode, give up

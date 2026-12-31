@@ -911,11 +911,11 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
     @androidx.annotation.OptIn(ExperimentalZeroShutterLag::class)
     val isPhotoEffectButtonVisible = combine(
         cameraConfiguration,
-        cameraMode,
         photoCaptureMode,
-    ) { cameraConfiguration, cameraMode, photoCaptureMode ->
-        cameraMode == CameraMode.PHOTO &&
-                photoCaptureMode != ImageCapture.CAPTURE_MODE_ZERO_SHUTTER_LAG &&
+    ) { cameraConfiguration, photoCaptureMode ->
+        // The camera mode check belongs to the UI, which applies it together with the
+        // displayed mode so the button never flickers while the mode chrome fades.
+        photoCaptureMode != ImageCapture.CAPTURE_MODE_ZERO_SHUTTER_LAG &&
                 cameraConfiguration.camera.supportedExtensionModes.size > 1
     }
 
