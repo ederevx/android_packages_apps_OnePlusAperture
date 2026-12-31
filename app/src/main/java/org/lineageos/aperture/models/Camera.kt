@@ -9,12 +9,14 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureRequest
 import android.os.Build
+import android.util.Log
 import androidx.annotation.OptIn
 import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.CameraInfo
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.CameraState
+import androidx.camera.core.DynamicRange
 import androidx.camera.core.ExperimentalLensFacing
 import androidx.camera.core.ExperimentalZeroShutterLag
 import androidx.camera.core.ImageCapture
@@ -37,7 +39,7 @@ import kotlin.reflect.safeCast
     ExperimentalZeroShutterLag::class,
 )
 class Camera private constructor(
-    cameraInfo: CameraInfo,
+    private val cameraInfo: CameraInfo,
     val logicalZoomRatios: SortedMap<Float, Float>,
     additionalVideoFrameRates: Map<Quality, Map<FrameRate, Boolean>>,
     val supportedExtensionModes: Set<Int>,
@@ -110,6 +112,10 @@ class Camera private constructor(
     private val supportedVideoFrameRates = cameraInfo.supportedFrameRateRanges.mapNotNull {
         FrameRate.fromRange(it.toClosedRange())
     }.toSet()
+
+    val slowMotionProfiles: List<SlowMotionProfile> by lazy {
+        readSlowMotionProfiles()
+    }
 
     private val videoCapabilities = Recorder.getVideoCapabilities(cameraInfo)
 
@@ -299,6 +305,56 @@ class Camera private constructor(
         mapper(it)
     }.toSet()
 
+    private fun readSlowMotionProfiles(): List<SlowMotionProfile> {
+        return try {
+            val capabilities = camera2CameraInfo.getCameraCharacteristic(
+                CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES
+            ) ?: return emptyList()
+
+            if (CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_CONSTRAINED_HIGH_SPEED_VIDEO
+                    !in capabilities
+            ) {
+                return emptyList()
+            }
+
+            val streamConfigurationMap = camera2CameraInfo.getCameraCharacteristic(
+                CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP
+            ) ?: return emptyList()
+
+            val highSpeedVideoSizes = streamConfigurationMap.highSpeedVideoSizes
+                ?.toSet()
+                .orEmpty()
+            val videoCapabilities = Recorder.getHighSpeedVideoCapabilities(cameraInfo)
+            val supportedQualities = videoCapabilities.getSupportedQualities(
+                DynamicRange.SDR
+            ).toSet()
+
+            SlowMotionProfile.PREFERRED_PROFILES.filter { profile ->
+                if (profile.quality !in supportedQualities ||
+                    profile.size !in highSpeedVideoSizes
+                ) {
+                    return@filter false
+                }
+
+                val fpsRanges = streamConfigurationMap.getHighSpeedVideoFpsRangesFor(
+                    profile.size
+                ) ?: return@filter false
+
+                fpsRanges.any { it == profile.frameRateRange }
+            }
+        } catch (e: IllegalArgumentException) {
+            logSlowMotionProfilesFailure(e)
+            emptyList()
+        } catch (e: IllegalStateException) {
+            logSlowMotionProfilesFailure(e)
+            emptyList()
+        }
+    }
+
+    private fun logSlowMotionProfilesFailure(exception: Exception) {
+        Log.w(LOG_TAG, "Unable to query slow-motion profiles for camera $cameraId", exception)
+    }
+
     private fun readManualExposureLimits(
         requestKeys: Set<CaptureRequest.Key<*>>,
     ): ManualControls.ExposureLimits? {
@@ -373,6 +429,8 @@ class Camera private constructor(
     }
 
     companion object {
+        private val LOG_TAG = Camera::class.java.simpleName
+
         fun fromCameraX(
             cameraXCameraInfo: CameraInfo,
             extensionsManager: ExtensionsManager,
