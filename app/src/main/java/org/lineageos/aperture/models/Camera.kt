@@ -291,12 +291,26 @@ class Camera private constructor(
         return supportedExtensionModes.contains(extensionMode)
     }
 
-    fun supportsCameraMode(cameraMode: CameraMode): Boolean {
-        return when (cameraMode) {
+    fun supportsCameraMode(cameraMode: CameraMode): Boolean =
+        when (cameraMode) {
+            CameraMode.PRO ->
+                (cameraFacing == CameraFacing.BACK ||
+                        cameraFacing == CameraFacing.FRONT) &&
+                        PhotoOutputFormat.JPEG in supportedPhotoOutputFormats &&
+                        (manualExposureLimits != null ||
+                                supportedWhiteBalances.isNotEmpty() ||
+                                manualFocusLimits != null)
+
+            CameraMode.PHOTO -> true
+
             CameraMode.VIDEO -> supportedVideoQualities.isNotEmpty()
-            else -> true
+
+            CameraMode.SLOW_MOTION ->
+                supportedVideoQualities.isNotEmpty() &&
+                        slowMotionProfiles.isNotEmpty()
+
+            CameraMode.QR -> true
         }
-    }
 
     private inline fun <T : Enum<T>> Camera2CameraInfo.getAndMapCameraCharacteristics(
         key: CameraCharacteristics.Key<IntArray>,

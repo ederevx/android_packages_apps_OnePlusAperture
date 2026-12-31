@@ -10,9 +10,11 @@ import android.app.KeyguardManager
 import android.content.ClipData
 import android.content.Intent
 import android.content.pm.ActivityInfo
+import android.content.res.ColorStateList
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Rect
+import android.graphics.Typeface
 import android.graphics.drawable.AnimatedVectorDrawable
 import android.graphics.drawable.ColorDrawable
 import android.icu.text.DecimalFormat
@@ -28,15 +30,17 @@ import android.view.GestureDetector
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.Surface
+import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.HorizontalScrollView
+import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.Spinner
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
@@ -67,6 +71,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.core.view.children
+import androidx.core.view.doOnPreDraw
 import androidx.core.view.isInvisible
 import androidx.core.view.isVisible
 import androidx.core.view.updateLayoutParams
@@ -80,7 +85,8 @@ import coil3.request.error
 import coil3.request.fallback
 import coil3.size.Scale
 import coil3.video.VideoFrameDecoder
-import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.google.android.material.button.MaterialButton
+import com.google.android.material.color.MaterialColors
 import com.google.android.material.materialswitch.MaterialSwitch
 import com.google.android.material.snackbar.Snackbar
 import com.google.android.material.slider.Slider
@@ -113,8 +119,8 @@ import org.lineageos.aperture.ext.setNoiseReductionMode
 import org.lineageos.aperture.ext.setPadding
 import org.lineageos.aperture.ext.setShadingMode
 import org.lineageos.aperture.ext.setVideoStabilizationMode
-import org.lineageos.aperture.ext.slide
 import org.lineageos.aperture.ext.slideDown
+import org.lineageos.aperture.ext.slideUp
 import org.lineageos.aperture.ext.smoothRotate
 import org.lineageos.aperture.ext.transform
 import org.lineageos.aperture.ext.updateBarsVisibility
@@ -129,6 +135,7 @@ import org.lineageos.aperture.models.FlashMode
 import org.lineageos.aperture.models.GestureAction
 import org.lineageos.aperture.models.GridMode
 import org.lineageos.aperture.models.HardwareKey
+import org.lineageos.aperture.models.ManualControlPresets
 import org.lineageos.aperture.models.ManualControls
 import org.lineageos.aperture.models.MediaType
 import org.lineageos.aperture.models.Permission
@@ -192,21 +199,25 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
     private val lensSelectorLayout by lazy { findViewById<LensSelectorLayout>(R.id.lensSelectorLayout) }
     private val levelerView by lazy { findViewById<LevelerView>(R.id.levelerView) }
     private val mainLayout by lazy { findViewById<ConstraintLayout>(R.id.mainLayout) }
-    private val manualExposureButton by lazy { findViewById<Button>(R.id.manualExposureButton) }
+    private val manualButtons by lazy {
+        mapOf(
+            ManualControlPresets.Parameter.ISO to findViewById<Button>(R.id.manualIsoButton),
+            ManualControlPresets.Parameter.SHUTTER to findViewById<Button>(R.id.manualShutterButton),
+            ManualControlPresets.Parameter.WHITE_BALANCE to findViewById<Button>(R.id.manualWhiteBalanceButton),
+            ManualControlPresets.Parameter.FOCUS to findViewById<Button>(R.id.manualFocusButton),
+        )
+    }
     private val micButton by lazy { findViewById<Button>(R.id.micButton) }
     private val previewBlurView by lazy { findViewById<PreviewBlurView>(R.id.previewBlurView) }
     private val proButton by lazy { findViewById<ImageButton>(R.id.proButton) }
+    private val proDropdownContainer by lazy { findViewById<FrameLayout>(R.id.proDropdownContainer) }
+    private val proOptionsButton by lazy { findViewById<ImageButton>(R.id.proOptionsButton) }
+    private val proTopBarLayout by lazy { findViewById<HorizontalScrollView>(R.id.proTopBarLayout) }
     private val screenFlashView by lazy { findViewById<ScreenFlashView>(R.id.screenFlashView) }
     private val secondaryBottomBarLayout by lazy { findViewById<ConstraintLayout>(R.id.secondaryBottomBarLayout) }
     private val secondaryTopBarLayout by lazy { findViewById<HorizontalScrollView>(R.id.secondaryTopBarLayout) }
     private val settingsButton by lazy { findViewById<Button>(R.id.settingsButton) }
     private val shutterButton by lazy { findViewById<ImageButton>(R.id.shutterButton) }
-    private val slowMotionButton by lazy { findViewById<Button>(R.id.slowMotionButton) }
-    private val slowMotionControls by lazy { findViewById<LinearLayout>(R.id.slowMotionControls) }
-    private val slowMotionDurationText by lazy { findViewById<TextView>(R.id.slowMotionDurationText) }
-    private val slowMotionProfileText by lazy { findViewById<TextView>(R.id.slowMotionProfileText) }
-    private val slowMotionRecordButton by lazy { findViewById<Button>(R.id.slowMotionRecordButton) }
-    private val slowMotionReturnButton by lazy { findViewById<Button>(R.id.slowMotionReturnButton) }
     private val timerButton by lazy { findViewById<Button>(R.id.timerButton) }
     private val videoFrameRateButton by lazy { findViewById<Button>(R.id.videoFrameRateButton) }
     private val videoQualityButton by lazy { findViewById<Button>(R.id.videoQualityButton) }
@@ -224,6 +235,36 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
      */
     private var galleryButtonUri: Uri? = null
 
+    private var wasSlowMotionRecording = false
+
+    private data class ManualToolbarSnapshot(
+        val cameraMode: CameraMode,
+        val cameraState: CameraState,
+        val captureRequestReady: Boolean,
+        val limits: ManualControls.Limits?,
+        val state: CaptureRequestSession.State<CameraConfiguration, ManualControls>?,
+    )
+
+    private var manualToolbarRevision: Long? = null
+
+    private enum class OptionsToolbar {
+        PHOTO,
+        PRO,
+    }
+
+    private var openOptionsToolbar: OptionsToolbar? = null
+    private var safeInsetTop = 0
+    private var safeInsetLeft = 0
+    private var safeInsetRight = 0
+
+    private val optionsToolbarBackCallback = object : OnBackPressedCallback(false) {
+        override fun handleOnBackPressed() {
+            if (openOptionsToolbar != null) {
+                setOpenOptionsToolbar(null)
+            }
+        }
+    }
+
     /**
      * Medias captured from secure activity will be stored here
      * NOTE: Order is important, the first element is the newest one.
@@ -238,7 +279,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
     private val gestureDetector by lazy {
         GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
             override fun onSingleTapUp(e: MotionEvent): Boolean {
-                viewFinderTouchEvent = e
+                viewFinderTouchEvent = if (viewModel.isSlowMotionOwned) null else e
                 return false
             }
 
@@ -249,6 +290,12 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                     if (!handler.hasMessages(MSG_ON_PINCH_TO_ZOOM) &&
                         abs(it.x - e2.x) > 75 * resources.displayMetrics.density
                     ) {
+                        if (viewModel.inSingleCaptureMode.value ||
+                            viewModel.cameraState.value != CameraState.IDLE
+                        ) {
+                            return@let true
+                        }
+                        viewModel.setSlowMotionLaunchAllowed(isSlowMotionLaunchAllowed())
                         if (e2.x > it.x) {
                             // Left to right
                             viewModel.previousCameraMode()
@@ -305,8 +352,9 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
 
     private val slowMotionBackCallback = object : OnBackPressedCallback(false) {
         override fun handleOnBackPressed() {
-            if (viewModel.slowMotionEnabled.value) {
-                slowMotionRecordButton.isEnabled = false
+            if (viewModel.cameraMode.value == CameraMode.SLOW_MOTION ||
+                viewModel.isSlowMotionOwned
+            ) {
                 viewModel.requestSlowMotionExit()
             } else {
                 isEnabled = false
@@ -408,8 +456,10 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
     @Suppress("ClickableViewAccessibility")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        setupManualToolbar()
 
         onBackPressedDispatcher.addCallback(this, slowMotionBackCallback)
+        onBackPressedDispatcher.addCallback(this, optionsToolbarBackCallback)
 
         // Enable edge-to-edge
         enableEdgeToEdge()
@@ -458,6 +508,10 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         // Setup window insets
         ViewCompat.setOnApplyWindowInsetsListener(mainLayout) { _, windowInsets ->
             val insets = windowInsets.getInsets(WindowInsetsCompat.Type.systemBars())
+            val safeInsets = windowInsets.getInsetsIgnoringVisibility(
+                WindowInsetsCompat.Type.systemBars() or
+                    WindowInsetsCompat.Type.displayCutout()
+            )
 
             cameraModeSelectorLayout.updateLayoutParams<ViewGroup.MarginLayoutParams> {
                 bottomMargin = insets.bottom
@@ -471,7 +525,30 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                 rightMargin = insets.right
             }
 
+            safeInsetTop = safeInsets.top
+            safeInsetLeft = safeInsets.left
+            safeInsetRight = safeInsets.right
+            proDropdownContainer.updateLayoutParams<ViewGroup.MarginLayoutParams> {
+                leftMargin = safeInsets.left
+                rightMargin = safeInsets.right
+            }
+            proOptionsButton.updateLayoutParams<ViewGroup.MarginLayoutParams> {
+                leftMargin = safeInsets.left
+                rightMargin = safeInsets.right
+            }
+            updateProDropdownPlacement()
+
             windowInsets
+        }
+
+        mainLayout.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            updateProDropdownPlacement()
+        }
+        islandView.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            updateProDropdownPlacement()
+        }
+        proTopBarLayout.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            updateProDropdownPlacement()
         }
 
         // Set secondary top bar button callbacks
@@ -484,18 +561,19 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         videoFrameRateButton.setOnClickListener {
             if (!viewModel.isSlowMotionOwned) viewModel.cycleVideoFrameRate()
         }
-        slowMotionButton.setOnClickListener { requestEnterSlowMotion() }
         videoDynamicRangeButton.setOnClickListener {
             if (!viewModel.isSlowMotionOwned) viewModel.cycleVideoDynamicRange()
         }
         effectButton.setOnClickListener {
             if (!viewModel.isSlowMotionOwned) viewModel.cycleExtensionMode()
         }
-        manualExposureButton.setOnClickListener {
-            if (!viewModel.isSlowMotionOwned) showManualControlsDialog()
-        }
         gridButton.setOnClickListener {
-            if (!viewModel.isSlowMotionOwned) viewModel.cycleGridMode()
+            if (!viewModel.isSlowMotionOwned ||
+                (viewModel.cameraMode.value == CameraMode.SLOW_MOTION &&
+                    viewModel.cameraState.value == CameraState.IDLE)
+            ) {
+                viewModel.cycleGridMode()
+            }
         }
         timerButton.setOnClickListener {
             if (!viewModel.isSlowMotionOwned) viewModel.toggleTimerMode()
@@ -504,12 +582,20 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
             if (!viewModel.isSlowMotionOwned) viewModel.toggleVideoMicrophoneEnabled()
         }
         settingsButton.setOnClickListener {
-            if (!viewModel.isSlowMotionOwned) openSettings()
+            if (!viewModel.isSlowMotionOwned ||
+                (viewModel.cameraMode.value == CameraMode.SLOW_MOTION &&
+                    viewModel.cameraState.value == CameraState.IDLE)
+            ) {
+                openSettings()
+            }
         }
 
         // Set secondary bottom bar button callbacks
         proButton.setOnClickListener {
-            if (!viewModel.isSlowMotionOwned) secondaryTopBarLayout.slide()
+            toggleOptionsToolbar(OptionsToolbar.PHOTO)
+        }
+        proOptionsButton.setOnClickListener {
+            toggleOptionsToolbar(OptionsToolbar.PRO)
         }
         googleLensButton.setOnClickListener {
             dismissKeyguardAndRun {
@@ -517,10 +603,10 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
             }
         }
         flashButton.setOnClickListener {
-            if (!viewModel.isSlowMotionOwned) viewModel.cycleFlashMode(false)
+            viewModel.cycleFlashMode(false)
         }
         flashButton.setOnLongClickListener {
-            if (viewModel.isSlowMotionOwned) {
+            if (viewModel.cameraMode.value == CameraMode.SLOW_MOTION) {
                 true
             } else {
                 viewModel.cycleFlashMode(true)
@@ -531,6 +617,9 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         viewFinder.setOnTouchListener { _, event ->
             if (viewModel.isSlowMotionOwned) {
                 viewFinderTouchEvent = null
+                if (viewModel.cameraState.value == CameraState.IDLE) {
+                    gestureDetector.onTouchEvent(event)
+                }
                 return@setOnTouchListener true
             }
             if (zoomGestureDetector.onTouchEvent(event) && zoomGestureDetectorIsInProgress) {
@@ -539,6 +628,10 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
             return@setOnTouchListener gestureDetector.onTouchEvent(event)
         }
         viewFinder.setOnClickListener {
+            if (openOptionsToolbar != null) {
+                setOpenOptionsToolbar(null)
+                return@setOnClickListener
+            }
             if (viewModel.isSlowMotionOwned) {
                 return@setOnClickListener
             }
@@ -550,8 +643,6 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                 handler.removeMessages(MSG_HIDE_EXPOSURE_SLIDER)
                 handler.sendMessageDelayed(handler.obtainMessage(MSG_HIDE_EXPOSURE_SLIDER), 2000)
             }
-
-            secondaryTopBarLayout.slideDown()
         }
 
         // Observe preview stream state
@@ -605,23 +696,14 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
             viewModel.onVideoRecordingStateButtonPress()
         }
 
-        slowMotionRecordButton.setOnClickListener {
-            triggerSlowMotionRecordingAction()
-        }
-        slowMotionReturnButton.setOnClickListener {
-            slowMotionRecordButton.isEnabled = false
-            viewModel.requestSlowMotionExit()
-        }
-
         shutterButton.setOnClickListener {
-            if (viewModel.isSlowMotionOwned) {
-                if (viewModel.slowMotionEnabled.value) {
-                    triggerSlowMotionRecordingAction()
-                }
+            if (viewModel.cameraMode.value == CameraMode.SLOW_MOTION) {
+                triggerSlowMotionRecordingAction()
                 return@setOnClickListener
             }
             // Shutter animation
             when (viewModel.cameraMode.value) {
+                CameraMode.PRO,
                 CameraMode.PHOTO -> {
                     if (viewModel.cameraState.value != CameraState.IDLE ||
                         !viewModel.captureRequestReady.value
@@ -643,13 +725,17 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                     }
                 }
 
-                else -> {}
+                CameraMode.SLOW_MOTION,
+                CameraMode.QR -> {}
             }
 
             startTimerAndRun {
                 when (viewModel.cameraMode.value) {
+                    CameraMode.PRO,
                     CameraMode.PHOTO -> viewModel.takePhoto()
+
                     CameraMode.VIDEO -> viewModel.captureVideo()
+
                     else -> {}
                 }
             }
@@ -683,8 +769,20 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         }
 
         // Set mode selector callback
-        cameraModeSelectorLayout.onModeSelectedCallback = {
-            if (!viewModel.isSlowMotionOwned) viewModel.setCameraMode(it)
+        cameraModeSelectorLayout.onModeSelectedCallback = { mode ->
+            viewModel.setSlowMotionLaunchAllowed(isSlowMotionLaunchAllowed())
+            viewModel.setCameraMode(mode)
+        }
+
+        lifecycleScope.launch {
+            lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                viewModel.modeSelection.collectLatest { selection ->
+                    cameraModeSelectorLayout.applyModeSelection(
+                        selection.generation,
+                        selection.requested,
+                    )
+                }
+            }
         }
 
         // Bind viewfinder and preview blur view
@@ -747,11 +845,20 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
     }
 
     override fun onStop() {
+        setOpenOptionsToolbar(null, animate = false)
+        proTopBarLayout.animate().cancel()
+        proOptionsButton.animate().cancel()
         if (viewModel.isSlowMotionOwned) {
             viewModel.interruptSlowMotion()
         }
         slowMotionBackCallback.isEnabled = false
+        optionsToolbarBackCallback.isEnabled = false
         super.onStop()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        viewModel.setSlowMotionLaunchAllowed(isSlowMotionLaunchAllowed())
     }
 
     override fun onDestroy() {
@@ -867,17 +974,12 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         }
 
         launch {
-            combine(
-                viewModel.cameraConfiguration,
-                viewModel.slowMotionEnabled,
-            ) { configuration, slowMotionEnabled ->
-                configuration to slowMotionEnabled
-            }.collectLatest { (configuration, slowMotionEnabled) ->
+            viewModel.cameraConfiguration.collectLatest { configuration ->
                 val bindingRevision = viewModel.beginCameraBinding(configuration)
                     ?: return@collectLatest
 
                 try {
-                    if (slowMotionEnabled) {
+                    if (configuration.cameraMode == CameraMode.SLOW_MOTION) {
                         bindSlowMotionSession(configuration, bindingRevision)
                         return@collectLatest
                     }
@@ -899,7 +1001,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
 
                     if (control == null) {
                         Log.wtf(
-                            LOG_TAG,
+                            "ApertureDebug",
                             "Camera2CameraControl not available even with camera ready?",
                         )
                         viewModel.onCameraBindingFailed(bindingRevision)
@@ -954,7 +1056,16 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: Exception) {
-                            viewModel.onCaptureRequestFailed(currentState.revision)
+                            Log.w("ApertureDebug", "Capture request options failed", e)
+                            if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) &&
+                                viewModel.isCurrentCaptureRequestState(
+                                    bindingRevision,
+                                    currentState,
+                                    configuration,
+                                )
+                            ) {
+                                viewModel.onCaptureRequestFailed(currentState.revision)
+                            }
                         }
                     }
                 } finally {
@@ -964,56 +1075,49 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         }
 
         launch {
-            combine(
-                viewModel.cameraMode,
-                viewModel.isSlowMotionActive,
-            ) { cameraMode, isSlowMotionActive ->
-                cameraMode to isSlowMotionActive
-            }.collectLatest { (cameraMode, isSlowMotionActive) ->
-                // Hide secondary top bar
-                secondaryTopBarLayout.isVisible = false
-
-                // Update secondary top bar buttons
-                aspectRatioButton.isVisible = cameraMode != CameraMode.VIDEO
-                val showVideoSettings = cameraMode == CameraMode.VIDEO && !isSlowMotionActive
-                videoQualityButton.isVisible = showVideoSettings
-                videoFrameRateButton.isVisible = showVideoSettings
-                videoDynamicRangeButton.isVisible = showVideoSettings
-                micButton.isVisible = showVideoSettings
+            viewModel.cameraMode.collectLatest { cameraMode ->
+                // Hide secondary top bar and configure its mode-specific buttons
+                configureOptionsToolbar(cameraMode)
 
                 // Update secondary bottom bar buttons
-                proButton.isVisible = cameraMode != CameraMode.QR && !isSlowMotionActive
+                val slowMotion = cameraMode == CameraMode.SLOW_MOTION
+                lensSelectorLayout.isVisible = !slowMotion
+                lensSelectorLayout.isInvisible = slowMotion
                 googleLensButton.isVisible = cameraMode == CameraMode.QR && isGoogleLensAvailable
 
                 // Update primary bar buttons
-                shutterButton.isInvisible = cameraMode == CameraMode.QR || isSlowMotionActive
+                shutterButton.isInvisible = cameraMode == CameraMode.QR
+                flipCameraButton.isInvisible = slowMotion
 
                 // Update camera mode selector
+                cameraModeSelectorLayout.isVisible = true
                 cameraModeSelectorLayout.setCurrentCameraMode(cameraMode)
-                cameraModeSelectorLayout.isVisible = !isSlowMotionActive
+            }
+        }
+
+        launch {
+            viewModel.availableCameraModes.collectLatest { availableCameraModes ->
+                cameraModeSelectorLayout.setAvailableCameraModes(availableCameraModes)
             }
         }
 
         launch {
             viewModel.cameraModeTransition.collectLatest { (oldCameraMode, newCameraMode) ->
-                when (oldCameraMode) {
-                    CameraMode.PHOTO -> when (newCameraMode) {
-                        CameraMode.VIDEO -> startShutterAnimation(ShutterAnimation.PhotoToVideo)
-                        else -> startShutterAnimation(ShutterAnimation.InitPhoto)
-                    }
+                wasSlowMotionRecording = false
+                when {
+                    newCameraMode == CameraMode.QR -> Unit
 
-                    CameraMode.VIDEO -> when (newCameraMode) {
-                        CameraMode.PHOTO -> startShutterAnimation(ShutterAnimation.VideoToPhoto)
-                        else -> startShutterAnimation(ShutterAnimation.InitVideo)
-                    }
+                    oldCameraMode?.isPhoto == true && newCameraMode.isVideo ->
+                        startShutterAnimation(ShutterAnimation.PhotoToVideo)
 
-                    CameraMode.QR, null -> when (newCameraMode) {
-                        CameraMode.PHOTO -> startShutterAnimation(ShutterAnimation.InitPhoto)
+                    oldCameraMode?.isVideo == true && newCameraMode.isPhoto ->
+                        startShutterAnimation(ShutterAnimation.VideoToPhoto)
 
-                        CameraMode.VIDEO -> startShutterAnimation(ShutterAnimation.InitVideo)
+                    newCameraMode.isPhoto ->
+                        startShutterAnimation(ShutterAnimation.InitPhoto)
 
-                        CameraMode.QR -> {}
-                    }
+                    newCameraMode.isVideo ->
+                        startShutterAnimation(ShutterAnimation.InitVideo)
                 }
             }
         }
@@ -1129,96 +1233,77 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
 
         launch {
             combine(
+                viewModel.cameraMode,
                 viewModel.cameraState,
                 viewModel.isSlowMotionActive,
-            ) { cameraState, isSlowMotionActive ->
-                cameraState to isSlowMotionActive
-            }.collectLatest { (cameraState, isSlowMotionActive) ->
+            ) { cameraMode, cameraState, isSlowMotionActive ->
+                Triple(cameraMode, cameraState, isSlowMotionActive)
+            }.collectLatest { (cameraMode, cameraState, isSlowMotionActive) ->
                 // Update secondary bar buttons
+                val slowMotionBusy =
+                    cameraMode == CameraMode.SLOW_MOTION && cameraState != CameraState.IDLE
+                proButton.isEnabled = !slowMotionBusy
+                if (slowMotionBusy && openOptionsToolbar == OptionsToolbar.PHOTO) {
+                    setOpenOptionsToolbar(null, animate = false)
+                }
                 timerButton.isEnabled = !isSlowMotionActive && cameraState == CameraState.IDLE
                 aspectRatioButton.isEnabled = !isSlowMotionActive && cameraState == CameraState.IDLE
-                settingsButton.isEnabled = !isSlowMotionActive && cameraState == CameraState.IDLE
+                settingsButton.isEnabled = cameraState == CameraState.IDLE
+                gridButton.isEnabled = cameraState == CameraState.IDLE
 
                 lensSelectorLayout.setCameraState(cameraState)
 
                 // Update primary bar buttons
                 galleryButtonCardView.isEnabled = cameraState == CameraState.IDLE
-                // Shutter button must stay enabled
                 flipCameraButton.isEnabled = cameraState == CameraState.IDLE
                 videoRecordingStateButton.isVisible =
                     cameraState.isRecordingVideo && !isSlowMotionActive
 
                 // Update camera mode selector
                 cameraModeSelectorLayout.setCameraState(cameraState)
+                shutterButton.contentDescription = getString(
+                    when {
+                        cameraMode == CameraMode.SLOW_MOTION ->
+                            if (cameraState.isRecordingVideo) {
+                                R.string.slow_motion_stop
+                            } else {
+                                R.string.slow_motion_record
+                            }
+
+                        else -> R.string.shutter_button_description
+                    }
+                )
+
+                // Update slow-motion ownership navigation and shutter animation
+                slowMotionBackCallback.isEnabled =
+                    cameraMode == CameraMode.SLOW_MOTION || isSlowMotionActive
+                val recordingSlowMotion =
+                    cameraMode == CameraMode.SLOW_MOTION && cameraState.isRecordingVideo
+                if (recordingSlowMotion && !wasSlowMotionRecording) {
+                    startShutterAnimation(ShutterAnimation.VideoStart)
+                } else if (!recordingSlowMotion && wasSlowMotionRecording &&
+                    cameraMode == CameraMode.SLOW_MOTION &&
+                    cameraState != CameraState.PRE_RECORDING_VIDEO &&
+                    cameraState != CameraState.RECORDING_VIDEO_PAUSED
+                ) {
+                    startShutterAnimation(ShutterAnimation.VideoEnd)
+                }
+                wasSlowMotionRecording = recordingSlowMotion
             }
         }
 
         launch {
-            combine(
-                viewModel.cameraConfiguration,
-                viewModel.isSlowMotionActive,
-                viewModel.cameraState,
-                viewModel.captureRequestReady,
-            ) { configuration, isSlowMotionActive, cameraState, captureRequestReady ->
-                val videoConfiguration = configuration as? CameraConfiguration.Video
-                val eligible = isSlowMotionOrdinaryLaunch() &&
-                        videoConfiguration?.camera?.slowMotionProfiles?.isNotEmpty() == true
-                val visible = eligible && !isSlowMotionActive
-                visible to (visible &&
-                        cameraState == CameraState.IDLE &&
-                        captureRequestReady)
-            }.collectLatest { (visible, enabled) ->
-                slowMotionButton.isVisible = visible
-                slowMotionButton.isEnabled = enabled
-            }
-        }
-
-        launch {
-            combine(
-                viewModel.slowMotionEnabled,
-                viewModel.cameraState,
-                viewModel.slowMotionProfile,
-            ) { slowMotionEnabled, cameraState, slowMotionProfile ->
-                Triple(slowMotionEnabled, cameraState, slowMotionProfile)
-            }.collectLatest { (slowMotionEnabled, cameraState, slowMotionProfile) ->
-                slowMotionControls.isVisible = slowMotionEnabled
-                slowMotionBackCallback.isEnabled = slowMotionEnabled
-                if (slowMotionEnabled) {
+            viewModel.isSlowMotionActive.collectLatest { isSlowMotionActive ->
+                if (isSlowMotionActive) {
                     secondaryTopBarLayout.isVisible = false
+                    setOpenOptionsToolbar(null, animate = false)
+                    proOptionsButton.isVisible = false
                     handler.removeMessages(MSG_HIDE_ZOOM_SLIDER)
                     handler.removeMessages(MSG_HIDE_FOCUS_RING)
                     handler.removeMessages(MSG_HIDE_EXPOSURE_SLIDER)
                     zoomLevel.isVisible = false
                     viewFinderFocus.isVisible = false
                     exposureLevel.isVisible = false
-                }
-                slowMotionProfileText.text = slowMotionProfile?.let { profile ->
-                    val qualityString = when (profile.quality) {
-                        Quality.FHD -> R.string.video_quality_fhd
-                        Quality.HD -> R.string.video_quality_hd
-                        else -> null
-                    }
-                    if (qualityString == null) {
-                        ""
-                    } else {
-                        resources.getString(
-                            R.string.slow_motion_profile,
-                            resources.getString(qualityString),
-                            profile.frameRateRange.lower,
-                        )
-                    }
-                } ?: ""
-                slowMotionRecordButton.setText(
-                    when (cameraState) {
-                        CameraState.RECORDING_VIDEO,
-                        CameraState.RECORDING_VIDEO_PAUSED -> R.string.slow_motion_stop
-                        else -> R.string.slow_motion_record
-                    }
-                )
-                slowMotionRecordButton.isEnabled = when (cameraState) {
-                    CameraState.IDLE -> slowMotionProfile != null
-                    CameraState.RECORDING_VIDEO -> true
-                    else -> false
                 }
             }
         }
@@ -1233,13 +1318,25 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
 
                 // Rotate info chip
                 islandView.setScreenRotation(screenRotation)
+                updateProDropdownPlacement()
 
                 // Rotate secondary top bar buttons
-                val secondaryTopBarLayoutChild =
-                    secondaryTopBarLayout.getChildAt(0) as? ViewGroup
-                secondaryTopBarLayoutChild?.children?.forEach { child ->
-                    if (child is Button) {
-                        child.smoothRotate(compensationValue)
+                secondaryTopBarLayout.getChildAt(0)?.let { child ->
+                    if (child is ViewGroup) {
+                        child.children.forEach { button ->
+                            if (button is Button) {
+                                button.smoothRotate(compensationValue)
+                            }
+                        }
+                    }
+                }
+                proTopBarLayout.getChildAt(0)?.let { child ->
+                    if (child is ViewGroup) {
+                        child.children.forEach { button ->
+                            if (button is Button) {
+                                button.smoothRotate(compensationValue)
+                            }
+                        }
                     }
                 }
 
@@ -1281,12 +1378,14 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
             combine(
                 viewModel.supportedFlashModes,
                 viewModel.isSlowMotionActive,
-            ) { supportedFlashModes, isSlowMotionActive ->
-                supportedFlashModes to isSlowMotionActive
-            }.collectLatest { (supportedFlashModes, isSlowMotionActive) ->
+                viewModel.cameraMode,
+            ) { supportedFlashModes, isSlowMotionActive, cameraMode ->
+                Triple(supportedFlashModes, isSlowMotionActive, cameraMode)
+            }.collectLatest { (supportedFlashModes, isSlowMotionActive, cameraMode) ->
                 // Hide the button if the only available mode is off,
                 // we want the user to know if any other mode is being used
-                flashButton.isVisible = !isSlowMotionActive &&
+                flashButton.isVisible =
+                    (!isSlowMotionActive || cameraMode == CameraMode.SLOW_MOTION) &&
                         (supportedFlashModes.size != 1 ||
                                 supportedFlashModes.firstOrNull() != FlashMode.OFF)
             }
@@ -1426,7 +1525,9 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
 
         launch {
             viewModel.zoomState.collectLatest { zoomState ->
-                zoomState?.takeIf { it.minZoomRatio != it.maxZoomRatio }?.let {
+                zoomState?.takeIf {
+                    !viewModel.isSlowMotionOwned && it.minZoomRatio != it.maxZoomRatio
+                }?.let {
                     zoomLevel.progress = it.linearZoom
                     zoomLevel.isVisible = true
 
@@ -1540,7 +1641,12 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         }
 
         launch {
-            viewModel.isPhotoEffectButtonVisible.collectLatest { isPhotoEffectButtonVisible ->
+            combine(
+                viewModel.cameraMode,
+                viewModel.isPhotoEffectButtonVisible,
+            ) { mode, available ->
+                mode == CameraMode.PHOTO && available
+            }.collectLatest { isPhotoEffectButtonVisible ->
                 effectButton.isVisible = isPhotoEffectButtonVisible
             }
         }
@@ -1552,31 +1658,37 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         }
 
         launch {
-            viewModel.manualControlLimits.collectLatest { manualControlLimits ->
-                manualExposureButton.isVisible = manualControlLimits != null
-                updateManualControlsButton()
-            }
-        }
-
-        launch {
-            viewModel.manualControls.collectLatest { manualControls ->
-                if (manualControls?.focusDistance != null) {
+            combine(
+                viewModel.cameraMode,
+                viewModel.cameraState,
+                viewModel.captureRequestReady,
+                viewModel.manualControlLimits,
+                viewModel.captureRequestState,
+            ) { cameraMode, cameraState, captureRequestReady, limits, state ->
+                ManualToolbarSnapshot(
+                    cameraMode,
+                    cameraState,
+                    captureRequestReady,
+                    limits,
+                    state,
+                )
+            }.collectLatest { snapshot ->
+                val controls = snapshot.state?.manualControls
+                if (controls?.focusDistance != null) {
                     handler.removeMessages(MSG_HIDE_FOCUS_RING)
                     viewFinderFocus.isVisible = false
                 }
-
-                if (manualControls != null) {
+                if (controls != null) {
                     exposureLevel.isVisible = false
                     handler.removeMessages(MSG_HIDE_EXPOSURE_SLIDER)
                 }
-
-                updateManualControlsButton()
-            }
-        }
-
-        launch {
-            viewModel.isManualControlsButtonEnabled.collectLatest { isManualControlsButtonEnabled ->
-                manualExposureButton.isEnabled = isManualControlsButtonEnabled
+                renderManualToolbar(
+                    snapshot.cameraMode,
+                    snapshot.cameraState,
+                    snapshot.captureRequestReady,
+                    snapshot.limits,
+                    snapshot.state,
+                )
             }
         }
 
@@ -1649,11 +1761,11 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                 videoDynamicRangeButton.setText(
                     when (videoDynamicRange) {
                         VideoDynamicRange.SDR -> R.string.video_dynamic_range_sdr
-                        VideoDynamicRange.HLG_10_BIT -> R.string.video_dynamic_range_hlg_10_bit
-                        VideoDynamicRange.HDR10_10_BIT -> R.string.video_dynamic_range_hdr10_10_bit
-                        VideoDynamicRange.HDR10_PLUS_10_BIT -> R.string.video_dynamic_range_hdr10_plus_10_bit
-                        VideoDynamicRange.DOLBY_VISION_10_BIT -> R.string.video_dynamic_range_dolby_vision_10_bit
-                        VideoDynamicRange.DOLBY_VISION_8_BIT -> R.string.video_dynamic_range_dolby_vision_8_bit
+                        VideoDynamicRange.HLG_10_BIT -> R.string.video_dynamic_range_hlg_short
+                        VideoDynamicRange.HDR10_10_BIT -> R.string.video_dynamic_range_hdr10_short
+                        VideoDynamicRange.HDR10_PLUS_10_BIT -> R.string.video_dynamic_range_hdr10_plus_short
+                        VideoDynamicRange.DOLBY_VISION_10_BIT -> R.string.video_dynamic_range_dolby_vision_10_short
+                        VideoDynamicRange.DOLBY_VISION_8_BIT -> R.string.video_dynamic_range_dolby_vision_8_short
                     }
                 )
             }
@@ -1694,7 +1806,6 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         launch {
             viewModel.videoRecordingDuration.collectLatest { videoRecordingDuration ->
                 cameraModeSelectorLayout.setVideoRecordingDuration(videoRecordingDuration)
-                slowMotionDurationText.text = TimeUtils.convertNanosToString(videoRecordingDuration)
             }
         }
 
@@ -1749,7 +1860,12 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         }
 
         launch {
-            viewModel.canFlipCamera.collectLatest { canFlipCamera ->
+            combine(
+                viewModel.canFlipCamera,
+                viewModel.cameraMode,
+            ) { canFlipCamera, cameraMode ->
+                canFlipCamera && cameraMode != CameraMode.SLOW_MOTION
+            }.collectLatest { canFlipCamera ->
                 flipCameraButton.isInvisible = !canFlipCamera
             }
         }
@@ -1773,6 +1889,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                 screenFlashView.setController(viewModel.cameraController)
                 screenFlashView.setScreenFlashWindow(window)
 
+                viewModel.setSlowMotionLaunchAllowed(isSlowMotionLaunchAllowed())
                 val videoRecordingAvailable = viewModel.isVideoRecordingAvailable()
                 if (viewModel.initialCameraMode == CameraMode.VIDEO && !videoRecordingAvailable) {
                     // If an app asked for a video we have to bail out
@@ -1837,7 +1954,10 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         bindingRevision: Long,
     ) {
         val videoConfiguration = configuration as? CameraConfiguration.Video ?: run {
-            viewModel.onSlowMotionUnavailable()
+            viewModel.onSlowMotionUnavailable(bindingRevision)
+            return
+        }
+        if (videoConfiguration.cameraMode != CameraMode.SLOW_MOTION) {
             return
         }
 
@@ -1846,7 +1966,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             Log.w(LOG_TAG, "Unable to obtain camera provider for slow motion", e)
-            viewModel.onSlowMotionUnavailable()
+            viewModel.onSlowMotionUnavailable(bindingRevision)
             return
         }
 
@@ -1855,7 +1975,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             Log.w(LOG_TAG, "Unable to resolve camera info for slow motion", e)
-            viewModel.onSlowMotionUnavailable()
+            viewModel.onSlowMotionUnavailable(bindingRevision)
             return
         }
 
@@ -1871,10 +1991,10 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             Log.w(LOG_TAG, "Unable to create slow-motion session", e)
-            viewModel.onSlowMotionUnavailable()
+            viewModel.onSlowMotionUnavailable(bindingRevision)
             return
         } ?: run {
-            viewModel.onSlowMotionUnavailable()
+            viewModel.onSlowMotionUnavailable(bindingRevision)
             return
         }
 
@@ -1892,7 +2012,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                 throw e
             } catch (e: Exception) {
                 Log.w(LOG_TAG, "Unable to disable torch for slow motion", e)
-                viewModel.onSlowMotionUnavailable()
+                viewModel.onSlowMotionUnavailable(bindingRevision)
                 return
             }
         }
@@ -1916,7 +2036,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
             throw e
         } catch (e: Exception) {
             Log.w(LOG_TAG, "Unable to clear capture request options for slow motion", e)
-            viewModel.onSlowMotionUnavailable()
+            viewModel.onSlowMotionUnavailable(bindingRevision)
             return
         }
 
@@ -1943,11 +2063,11 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
                 Log.w(LOG_TAG, "Unable to bind slow-motion session", e)
-                viewModel.onSlowMotionUnavailable()
+                viewModel.onSlowMotionUnavailable(bindingRevision)
                 return
             }
             bound = true
-            if (!viewModel.onSlowMotionSessionBound(session)) {
+            if (!viewModel.onSlowMotionSessionBound(session, bindingRevision)) {
                 return
             }
 
@@ -1960,23 +2080,22 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                                 "Slow-motion camera error: code: ${error.code}, type: ${error.type}",
                                 error.cause,
                             )
-                            viewModel.onSlowMotionUnavailable()
+                            viewModel.onSlowMotionUnavailable(bindingRevision)
                         }
                     }
                 }
                 awaitCancellation()
             }
         } finally {
-            viewModel.endCameraBinding(bindingRevision)
-            if (bound) {
-                viewModel.onSlowMotionSessionReleased(session)
-            }
             try {
                 session.unbind(provider)
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
                 Log.w(LOG_TAG, "Unable to unbind slow-motion session", e)
             } finally {
+                if (bound) {
+                    viewModel.onSlowMotionSessionReleased(session)
+                }
                 session.clearPreviewSurfaceProvider()
                 screenFlashView.setController(viewModel.cameraController)
                 screenFlashView.setScreenFlashWindow(window)
@@ -1989,6 +2108,9 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
      * Rebind cameraProvider use cases
      */
     private fun bindCameraUseCases(cameraConfiguration: CameraConfiguration) {
+        require(cameraConfiguration.cameraMode != CameraMode.SLOW_MOTION) {
+            "Trying to bind ordinary use cases for slow-motion mode"
+        }
         require(viewModel.cameraState.value == CameraState.IDLE) {
             "Trying to rebind camera while camera is not in IDLE state"
         }
@@ -2161,6 +2283,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         check(
             manualControls == null ||
                 (configuration is CameraConfiguration.Photo &&
+                    configuration.cameraMode == CameraMode.PRO &&
                     configuration.extensionMode == ExtensionMode.NONE)
         )
 
@@ -2397,320 +2520,405 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         finish()
     }
 
-    private fun showManualControlsDialog() {
-        val limits = viewModel.manualControlLimits.value ?: return
-        val openingState = viewModel.captureRequestState.value ?: return
-        val openingRevision = openingState.revision
-        val openingConfiguration = openingState.configuration
-        val current = viewModel.manualControls.value
-        val hasExposure = limits.exposure != null
-        val hasWhiteBalance = limits.whiteBalances.isNotEmpty()
-        val hasFocus = limits.focus != null
+    private fun configureOptionsToolbar(mode: CameraMode) {
+        setOpenOptionsToolbar(null, animate = false)
+        secondaryTopBarLayout.clearAnimation()
+        secondaryTopBarLayout.isVisible = false
 
-        val content = layoutInflater.inflate(R.layout.dialog_manual_exposure, null, false)
-        val manualExposureGroup =
-            content.findViewById<LinearLayout>(R.id.manualExposureGroup)
-        val manualExposureEnabled =
-            content.findViewById<MaterialSwitch>(R.id.manualExposureEnabled)
-        val manualIsoLabel = content.findViewById<TextView>(R.id.manualIsoLabel)
-        val manualIso = content.findViewById<Slider>(R.id.manualIso)
-        val manualShutterLabel = content.findViewById<TextView>(R.id.manualShutterLabel)
-        val manualShutter = content.findViewById<Slider>(R.id.manualShutter)
-        val manualWhiteBalanceGroup =
-            content.findViewById<LinearLayout>(R.id.manualWhiteBalanceGroup)
-        val manualWhiteBalance = content.findViewById<Spinner>(R.id.manualWhiteBalance)
-        val manualFocusGroup =
-            content.findViewById<LinearLayout>(R.id.manualFocusGroup)
-        val manualFocusEnabled =
-            content.findViewById<MaterialSwitch>(R.id.manualFocusEnabled)
-        val manualFocusLabel = content.findViewById<TextView>(R.id.manualFocusLabel)
-        val manualFocus = content.findViewById<Slider>(R.id.manualFocus)
+        val pro = mode == CameraMode.PRO
+        val video = mode == CameraMode.VIDEO
+        val slowMotion = mode == CameraMode.SLOW_MOTION
+        val common = mode.isPhoto || video
 
-        manualExposureGroup.isVisible = hasExposure
-        manualWhiteBalanceGroup.isVisible = hasWhiteBalance
-        manualFocusGroup.isVisible = hasFocus
-        manualFocusEnabled.isChecked = current?.focusDistance != null
+        proButton.isVisible = mode.isPhoto || mode.isVideo
+        proOptionsButton.isVisible = pro
 
-        val combinedCapabilities =
-            hasExposure && (hasWhiteBalance || hasFocus)
-        manualExposureEnabled.isVisible = combinedCapabilities
-        manualExposureEnabled.isChecked = hasExposure &&
-                (!combinedCapabilities || current?.exposure != null)
+        aspectRatioButton.isVisible = mode.isPhoto
+        videoQualityButton.isVisible = video
+        videoFrameRateButton.isVisible = video
+        videoDynamicRangeButton.isVisible = video
+        micButton.isVisible = video
 
-        var draftExposure: ManualControls.Exposure? = null
-        val exposureLimits = limits.exposure
-        if (exposureLimits != null) {
-            val sensitivityRange = exposureLimits.sensitivity.first.toLong()..
-                    exposureLimits.sensitivity.last.toLong()
-            val exposureRange = exposureLimits.exposureTimeNs
-            var sensitivity = current?.exposure?.sensitivity ?: ManualControls.midpointOf(
-                sensitivityRange
-            ).toInt().coerceIn(exposureLimits.sensitivity)
-            var exposureTimeNs = current?.exposure?.exposureTimeNs ?: ManualControls.midpointOf(
-                exposureRange
-            )
-            draftExposure = ManualControls.Exposure(sensitivity, exposureTimeNs)
+        timerButton.isVisible = common
+        gridButton.isVisible = common || slowMotion
+        settingsButton.isVisible = common || slowMotion
 
-            fun refreshLabels() {
-                val shutterSpeed = formatShutterSpeed(exposureTimeNs)
-                manualIsoLabel.text = resources.getString(
-                    R.string.manual_exposure_iso,
-                    sensitivity,
-                )
-                manualShutterLabel.text = resources.getString(
-                    R.string.manual_exposure_shutter,
-                    shutterSpeed,
-                )
-                manualIso.contentDescription = resources.getString(
-                    R.string.manual_exposure_iso,
-                    sensitivity,
-                )
-                manualShutter.contentDescription = resources.getString(
-                    R.string.manual_exposure_shutter,
-                    shutterSpeed,
-                )
+        if (!pro) {
+            manualButtons.values.forEach {
+                it.isVisible = false
+                it.isEnabled = false
             }
-
-            fun refreshExposureEnabled() {
-                val enabled = manualExposureEnabled.isChecked
-                manualIso.isEnabled = enabled
-                manualShutter.isEnabled = enabled
-                manualIsoLabel.isEnabled = enabled
-                manualShutterLabel.isEnabled = enabled
-            }
-
-            manualIso.value = ManualControls.positionOf(
-                sensitivity.toLong(),
-                sensitivityRange,
-            )
-            manualShutter.value = ManualControls.positionOf(
-                exposureTimeNs,
-                exposureRange,
-            )
-
-            manualIso.addOnChangeListener { _, value, _ ->
-                sensitivity = ManualControls.valueAt(
-                    value,
-                    sensitivityRange,
-                ).toInt().coerceIn(exposureLimits.sensitivity)
-                draftExposure = ManualControls.Exposure(sensitivity, exposureTimeNs)
-                refreshLabels()
-            }
-            manualShutter.addOnChangeListener { _, value, _ ->
-                exposureTimeNs = ManualControls.valueAt(value, exposureRange)
-                draftExposure = ManualControls.Exposure(sensitivity, exposureTimeNs)
-                refreshLabels()
-            }
-            manualExposureEnabled.setOnCheckedChangeListener { _, _ ->
-                refreshExposureEnabled()
-            }
-
-            refreshLabels()
-            refreshExposureEnabled()
         }
-
-        var draftFocusDistance: Float? = null
-
-        limits.focus?.let { focusLimits ->
-            var distance = current?.focusDistance ?: 0f
-            draftFocusDistance = distance
-
-            fun updateFocusLabel() {
-                val label = focusDistanceLabel(distance)
-                manualFocusLabel.text = label
-                manualFocus.contentDescription = label
-            }
-
-            fun updateFocusEnabled() {
-                val enabled = manualFocusEnabled.isChecked
-                manualFocus.isEnabled = enabled
-                manualFocusLabel.isEnabled = enabled
-            }
-
-            manualFocus.value = focusLimits.positionOf(distance)
-
-            manualFocus.addOnChangeListener { _, value, _ ->
-                distance = focusLimits.valueAt(value)
-                draftFocusDistance = distance
-                updateFocusLabel()
-            }
-
-            manualFocusEnabled.setOnCheckedChangeListener { _, _ ->
-                updateFocusEnabled()
-            }
-
-            updateFocusLabel()
-            updateFocusEnabled()
-        }
-
-        val choices = listOf<WhiteBalance?>(null) + limits.whiteBalances
-        if (hasWhiteBalance) {
-            val adapter = ArrayAdapter(
-                this,
-                android.R.layout.simple_spinner_item,
-                choices.map(::whiteBalanceLabel),
-            ).apply {
-                setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
-            }
-            manualWhiteBalance.adapter = adapter
-            manualWhiteBalance.setSelection(
-                choices.indexOf(current?.whiteBalance).coerceAtLeast(0)
-            )
-        }
-
-        fun isStillCurrent(): Boolean {
-            val liveState = viewModel.captureRequestState.value ?: return false
-            return viewModel.cameraState.value == CameraState.IDLE &&
-                    viewModel.captureRequestReady.value &&
-                    liveState.revision == openingRevision &&
-                    liveState.configuration === openingConfiguration &&
-                    viewModel.manualControlLimits.value == limits &&
-                    viewModel.manualControls.value == current
-        }
-
-        MaterialAlertDialogBuilder(this)
-            .setTitle(R.string.manual_controls_title)
-            .setView(content)
-            .setNeutralButton(R.string.manual_exposure_auto) { _, _ ->
-                if (isStillCurrent()) {
-                    viewModel.setManualControls(null)
-                }
-            }
-            .setNegativeButton(android.R.string.cancel, null)
-            .setPositiveButton(R.string.manual_exposure_apply) { _, _ ->
-                if (isStillCurrent()) {
-                    val exposure = if (hasExposure &&
-                        (!combinedCapabilities || manualExposureEnabled.isChecked)
-                    ) {
-                        draftExposure
-                    } else {
-                        null
-                    }
-
-                    val whiteBalance = if (limits.whiteBalances.isEmpty()) {
-                        null
-                    } else {
-                        choices[manualWhiteBalance.selectedItemPosition]
-                    }
-
-                    val focusDistance = draftFocusDistance?.takeIf {
-                        manualFocusEnabled.isChecked
-                    }
-
-                    viewModel.setManualControls(
-                        ManualControls.create(
-                            exposure = exposure,
-                            whiteBalance = whiteBalance,
-                            focusDistance = focusDistance,
-                        )
-                    )
-                }
-            }
-            .show()
+        updateProDropdownPlacement()
     }
 
-    private fun updateManualControlsButton() {
-        val limits = viewModel.manualControlLimits.value
-        val manualControls = viewModel.manualControls.value
-        val exposure = manualControls?.exposure
-        val whiteBalance = manualControls?.whiteBalance
-        val focusDistance = manualControls?.focusDistance
-
-        var text: String
-        var contentDescription: String
-        when {
-            exposure != null && whiteBalance != null -> {
-                val shutterSpeed = formatShutterSpeed(exposure.exposureTimeNs)
-                text = resources.getString(
-                    R.string.manual_combined_summary,
-                    exposure.sensitivity,
-                )
-                contentDescription = resources.getString(
-                    R.string.manual_combined_content_description,
-                    exposure.sensitivity,
-                    shutterSpeed,
-                    whiteBalanceLabel(whiteBalance),
-                )
-            }
-
-            exposure != null -> {
-                val shutterSpeed = formatShutterSpeed(exposure.exposureTimeNs)
-                text = resources.getString(
-                    R.string.manual_exposure_summary,
-                    exposure.sensitivity,
-                    shutterSpeed,
-                )
-                contentDescription = resources.getString(
-                    R.string.manual_exposure_content_description,
-                    exposure.sensitivity,
-                    shutterSpeed,
-                )
-            }
-
-            whiteBalance != null -> {
-                text = resources.getString(R.string.manual_white_balance_summary)
-                contentDescription = resources.getString(
-                    R.string.manual_white_balance_content_description,
-                    whiteBalanceLabel(whiteBalance),
-                )
-            }
-
-            else -> {
-                text = resources.getString(R.string.manual_exposure)
-                val base = when {
-                    limits?.exposure != null && limits.whiteBalances.isNotEmpty() ->
-                        R.string.manual_controls_combined_content_description
-
-                    limits?.whiteBalances?.isNotEmpty() == true ->
-                        R.string.manual_controls_white_balance_content_description
-
-                    limits?.exposure != null ->
-                        R.string.manual_controls_exposure_content_description
-
-                    else -> null
-                }
-
-                contentDescription = when {
-                    base == null && limits?.focus != null ->
-                        resources.getString(
-                            R.string.manual_controls_focus_content_description
-                        )
-
-                    base != null && limits?.focus != null ->
-                        resources.getString(
-                            R.string.manual_controls_with_focus_content_description,
-                            resources.getString(base),
-                            resources.getString(R.string.manual_focus_title),
-                        )
-
-                    else -> resources.getString(
-                        base ?: R.string.manual_controls_exposure_content_description
-                    )
-                }
-            }
+    private fun toggleOptionsToolbar(toolbar: OptionsToolbar) {
+        val mode = viewModel.cameraMode.value
+        if (mode == CameraMode.QR ||
+            (toolbar == OptionsToolbar.PRO && mode != CameraMode.PRO) ||
+            (viewModel.isSlowMotionOwned && mode != CameraMode.SLOW_MOTION) ||
+            (mode == CameraMode.SLOW_MOTION &&
+                viewModel.cameraState.value != CameraState.IDLE)
+        ) {
+            return
         }
 
-        if (focusDistance != null) {
-            val focusDescription = resources.getString(
-                R.string.manual_focus_content_description,
-                focusDistanceLabel(focusDistance),
-            )
-            if (exposure != null || whiteBalance != null) {
-                text = resources.getString(R.string.manual_focus_combined_summary)
-                contentDescription = resources.getString(
-                    R.string.manual_controls_with_focus_content_description,
-                    contentDescription,
-                    focusDescription,
+        setOpenOptionsToolbar(
+            if (openOptionsToolbar == toolbar) null else toolbar
+        )
+    }
+
+    private fun setOpenOptionsToolbar(
+        toolbar: OptionsToolbar?,
+        animate: Boolean = true,
+    ) {
+        openOptionsToolbar = toolbar
+        optionsToolbarBackCallback.isEnabled = toolbar != null
+
+        when (toolbar) {
+            OptionsToolbar.PHOTO -> {
+                setProDropdownExpanded(false, animate)
+                if (!secondaryTopBarLayout.isVisible) {
+                    secondaryTopBarLayout.clearAnimation()
+                    secondaryTopBarLayout.slideUp()
+                }
+                secondaryTopBarLayout.doOnPreDraw {
+                    if (openOptionsToolbar != OptionsToolbar.PHOTO) {
+                        return@doOnPreDraw
+                    }
+                    it.scrollTo(0, 0)
+                }
+            }
+
+            OptionsToolbar.PRO -> {
+                if (secondaryTopBarLayout.isVisible) {
+                    secondaryTopBarLayout.slideDown()
+                } else {
+                    secondaryTopBarLayout.clearAnimation()
+                    secondaryTopBarLayout.isVisible = false
+                }
+                setProDropdownExpanded(true, animate)
+            }
+
+            null -> {
+                if (secondaryTopBarLayout.isVisible) {
+                    if (animate) {
+                        secondaryTopBarLayout.slideDown()
+                    } else {
+                        secondaryTopBarLayout.clearAnimation()
+                        secondaryTopBarLayout.isVisible = false
+                    }
+                }
+                setProDropdownExpanded(false, animate)
+            }
+        }
+    }
+
+    private fun setProDropdownExpanded(
+        expanded: Boolean,
+        animate: Boolean,
+    ) {
+        proTopBarLayout.animate().cancel()
+        proTopBarLayout.clearAnimation()
+        updateProChevron(expanded, animate)
+
+        val duration = resources.getInteger(
+            android.R.integer.config_shortAnimTime
+        ).toLong()
+
+        if (expanded) {
+            proDropdownContainer.isVisible = true
+            if (!animate) {
+                proTopBarLayout.translationY = 0f
+                proTopBarLayout.alpha = 1f
+                scrollProToolbarToEnd()
+                return
+            }
+
+            proTopBarLayout.alpha = 0f
+            proTopBarLayout.translationY = 0f
+            proTopBarLayout.doOnPreDraw {
+                if (openOptionsToolbar != OptionsToolbar.PRO) {
+                    return@doOnPreDraw
+                }
+                proTopBarLayout.translationY =
+                    -proTopBarLayout.height.toFloat()
+                proTopBarLayout.animate()
+                    .translationY(0f)
+                    .alpha(1f)
+                    .setDuration(duration)
+                    .start()
+                scrollProToolbarToEnd()
+            }
+        } else {
+            if (!animate || !proDropdownContainer.isVisible) {
+                proDropdownContainer.isVisible = false
+                proTopBarLayout.translationY = 0f
+                proTopBarLayout.alpha = 1f
+                return
+            }
+
+            val height = proTopBarLayout.height.coerceAtLeast(1)
+            proTopBarLayout.animate()
+                .translationY(-height.toFloat())
+                .alpha(0f)
+                .setDuration(duration)
+                .withEndAction {
+                    if (openOptionsToolbar != OptionsToolbar.PRO) {
+                        proDropdownContainer.isVisible = false
+                        proTopBarLayout.translationY = 0f
+                        proTopBarLayout.alpha = 1f
+                    }
+                }
+                .start()
+        }
+    }
+
+    private fun scrollProToolbarToEnd() {
+        val content = proTopBarLayout.getChildAt(0) ?: return
+        val viewport = (
+            proTopBarLayout.width - proTopBarLayout.paddingLeft - proTopBarLayout.paddingRight
+        ).coerceAtLeast(0)
+        val maxScroll = (content.width - viewport).coerceAtLeast(0)
+        val rtl = proTopBarLayout.layoutDirection == View.LAYOUT_DIRECTION_RTL
+        proTopBarLayout.scrollTo(if (rtl) 0 else maxScroll, 0)
+    }
+
+    private fun updateProChevron(
+        expanded: Boolean,
+        animate: Boolean,
+    ) {
+        val target = if (expanded) 180f else 0f
+        proOptionsButton.animate().cancel()
+
+        if (animate) {
+            proOptionsButton.animate()
+                .rotation(target)
+                .setDuration(
+                    resources.getInteger(android.R.integer.config_shortAnimTime).toLong()
                 )
+                .start()
+        } else {
+            proOptionsButton.rotation = target
+        }
+
+        proOptionsButton.contentDescription = getString(
+            if (expanded) {
+                R.string.pro_options_collapse
             } else {
-                text = resources.getString(R.string.manual_focus_summary)
-                contentDescription = focusDescription
+                R.string.pro_options_expand
+            }
+        )
+        ViewCompat.setStateDescription(
+            proOptionsButton,
+            getString(
+                if (expanded) {
+                    R.string.pro_options_collapse
+                } else {
+                    R.string.pro_options_expand
+                }
+            ),
+        )
+    }
+
+    private fun updateProDropdownPlacement() {
+        val margin = resources.getDimensionPixelSize(R.dimen.camera_pro_dropdown_margin)
+        var top = safeInsetTop + margin
+
+        if (proOptionsButton.isVisible && proOptionsButton.width > 0 &&
+            viewFinder.width > 0
+        ) {
+            val viewLocation = IntArray(2)
+            viewFinder.getLocationInWindow(viewLocation)
+
+            val safeWidth = (
+                viewFinder.width - safeInsetLeft - safeInsetRight
+            ).coerceAtLeast(0)
+            val centerX = viewLocation[0] + safeInsetLeft + safeWidth / 2
+            val triggerLeft = centerX - proOptionsButton.width / 2
+            val triggerTop = viewLocation[1] + top
+            val triggerRect = Rect(
+                triggerLeft,
+                triggerTop,
+                triggerLeft + proOptionsButton.width,
+                triggerTop + proOptionsButton.height,
+            )
+
+            val islandRect = Rect()
+            if (islandView.isShown && islandView.getGlobalVisibleRect(islandRect)) {
+                if (Rect.intersects(triggerRect, islandRect)) {
+                    top = islandRect.bottom - viewLocation[1] + margin
+                }
+
+                val dropdownHeight = proTopBarLayout.height
+                    .coerceAtLeast(proTopBarLayout.measuredHeight)
+                if (dropdownHeight > 0) {
+                    val dropdownTop = viewLocation[1] + top + proOptionsButton.height
+                    val dropdownRect = Rect(
+                        viewLocation[0] + safeInsetLeft,
+                        dropdownTop,
+                        viewLocation[0] + viewFinder.width - safeInsetRight,
+                        dropdownTop + dropdownHeight,
+                    )
+                    if (Rect.intersects(dropdownRect, islandRect)) {
+                        top = islandRect.bottom - viewLocation[1] + margin
+                    }
+                }
             }
         }
 
-        manualExposureButton.text = text
-        manualExposureButton.contentDescription = contentDescription
+        if (proOptionsButton.layoutParams is ViewGroup.MarginLayoutParams) {
+            val params = proOptionsButton.layoutParams as ViewGroup.MarginLayoutParams
+            if (params.topMargin != top) {
+                params.topMargin = top
+                proOptionsButton.layoutParams = params
+            }
+        }
     }
+
+    private fun setupManualToolbar() {
+        manualButtons.forEach { (parameter, button) ->
+            button.setOnClickListener {
+                if (viewModel.cameraMode.value != CameraMode.PRO ||
+                    viewModel.isSlowMotionOwned ||
+                    viewModel.inSingleCaptureMode.value
+                ) {
+                    return@setOnClickListener
+                }
+                val revision = manualToolbarRevision ?: return@setOnClickListener
+                if (viewModel.cycleManualControl(parameter, revision)) {
+                    manualToolbarRevision = null
+                    manualButtons.values.forEach { it.isEnabled = false }
+                }
+            }
+        }
+    }
+
+    private fun renderManualToolbar(
+        mode: CameraMode,
+        cameraState: CameraState,
+        ready: Boolean,
+        limits: ManualControls.Limits?,
+        state: CaptureRequestSession.State<CameraConfiguration, ManualControls>?,
+    ) {
+        manualToolbarRevision = null
+
+        val configuration = state?.configuration
+        if (mode != CameraMode.PRO ||
+            configuration?.cameraMode != CameraMode.PRO ||
+            limits == null ||
+            state == null
+        ) {
+            manualButtons.values.forEach {
+                it.isVisible = false
+                it.isEnabled = false
+            }
+            return
+        }
+
+        val presets = ManualControlPresets(limits)
+        val controls = state.manualControls
+        val liveState = viewModel.captureRequestState.value
+        val canInteract = cameraState == CameraState.IDLE &&
+                ready &&
+                !viewModel.isSlowMotionOwned &&
+                !viewModel.inSingleCaptureMode.value &&
+                liveState != null &&
+                liveState.revision == state.revision &&
+                liveState.configuration === state.configuration
+        if (canInteract) {
+            manualToolbarRevision = state.revision
+        }
+
+        manualButtons.forEach { (parameter, button) ->
+            val supported = presets.supports(parameter)
+            button.isVisible = supported
+            button.isEnabled = supported && canInteract
+            if (!supported) {
+                return@forEach
+            }
+
+            when (parameter) {
+                ManualControlPresets.Parameter.ISO -> {
+                    val exposure = controls?.exposure
+                    button.text = if (exposure == null) {
+                        getString(R.string.manual_iso_auto)
+                    } else {
+                        resources.getString(R.string.manual_exposure_iso, exposure.sensitivity)
+                    }
+                    button.contentDescription = button.text
+                }
+
+                ManualControlPresets.Parameter.SHUTTER -> {
+                    val exposure = controls?.exposure
+                    button.text = if (exposure == null) {
+                        getString(R.string.manual_shutter_auto)
+                    } else {
+                        resources.getString(
+                            R.string.manual_shutter_value,
+                            formatShutterSpeed(exposure.exposureTimeNs),
+                        )
+                    }
+                    button.contentDescription = if (exposure == null) {
+                        getString(R.string.manual_shutter_auto)
+                    } else {
+                        resources.getString(
+                            R.string.manual_exposure_shutter,
+                            formatShutterSpeed(exposure.exposureTimeNs),
+                        )
+                    }
+                }
+
+                ManualControlPresets.Parameter.WHITE_BALANCE -> {
+                    val whiteBalance = controls?.whiteBalance
+                    button.text = if (whiteBalance == null) {
+                        getString(R.string.manual_wb_auto)
+                    } else {
+                        resources.getString(
+                            R.string.manual_wb_value,
+                            whiteBalanceShortLabel(whiteBalance),
+                        )
+                    }
+                    button.contentDescription = if (whiteBalance == null) {
+                        getString(R.string.manual_wb_auto)
+                    } else {
+                        resources.getString(
+                            R.string.manual_white_balance_content_description,
+                            whiteBalanceLabel(whiteBalance),
+                        )
+                    }
+                }
+
+                ManualControlPresets.Parameter.FOCUS -> {
+                    val distance = controls?.focusDistance
+                    button.text = when {
+                        distance == null -> getString(R.string.manual_focus_auto)
+                        distance == 0f -> getString(R.string.manual_focus_inf)
+                        else -> resources.getString(R.string.manual_focus_value, distance)
+                    }
+                    button.contentDescription = if (distance == null) {
+                        getString(R.string.manual_focus_auto)
+                    } else {
+                        focusDistanceLabel(distance)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun whiteBalanceShortLabel(whiteBalance: WhiteBalance?): String =
+        getString(
+            when (whiteBalance) {
+                null -> R.string.manual_exposure_auto
+                WhiteBalance.INCANDESCENT -> R.string.manual_wb_incandescent_short
+                WhiteBalance.FLUORESCENT -> R.string.manual_wb_fluorescent_short
+                WhiteBalance.WARM_FLUORESCENT -> R.string.manual_wb_warm_fluorescent_short
+                WhiteBalance.DAYLIGHT -> R.string.manual_wb_daylight_short
+                WhiteBalance.CLOUDY_DAYLIGHT -> R.string.manual_wb_cloudy_short
+                WhiteBalance.TWILIGHT -> R.string.manual_wb_twilight_short
+                WhiteBalance.SHADE -> R.string.manual_wb_shade_short
+            }
+        )
 
     private fun focusDistanceLabel(distance: Float): String {
         if (distance == 0f) {
@@ -2784,23 +2992,25 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
     private fun isSlowMotionLaunchAllowed(): Boolean =
         isSlowMotionOrdinaryLaunch() && !keyguardManager.isKeyguardLocked
 
-    private fun requestEnterSlowMotion() {
-        if (!viewModel.enterSlowMotion(isSlowMotionLaunchAllowed())) {
-            Toast.makeText(this, R.string.slow_motion_unavailable, Toast.LENGTH_SHORT).show()
-        }
-    }
-
     private fun triggerSlowMotionRecordingAction() {
-        if (!viewModel.slowMotionEnabled.value) {
+        if (viewModel.cameraMode.value != CameraMode.SLOW_MOTION ||
+            !viewModel.isShutterButtonEnabled.value ||
+            !shutterButton.isEnabled
+        ) {
             return
         }
         when (viewModel.cameraState.value) {
-            CameraState.IDLE,
-            CameraState.RECORDING_VIDEO -> {
-                if (!slowMotionRecordButton.isEnabled) {
+            CameraState.IDLE -> {
+                viewModel.setSlowMotionLaunchAllowed(isSlowMotionLaunchAllowed())
+                if (!isSlowMotionLaunchAllowed()) {
                     return
                 }
-                slowMotionRecordButton.isEnabled = false
+                shutterButton.isEnabled = false
+                viewModel.captureVideo()
+            }
+
+            CameraState.RECORDING_VIDEO -> {
+                shutterButton.isEnabled = false
                 viewModel.captureVideo()
             }
 

@@ -43,7 +43,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -66,6 +68,7 @@ import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.lineageos.aperture.ext.applicationContext
 import org.lineageos.aperture.ext.broadcastReceiverFlow
@@ -88,10 +91,12 @@ import org.lineageos.aperture.models.DistortionCorrectionMode
 import org.lineageos.aperture.models.EdgeMode
 import org.lineageos.aperture.models.Event
 import org.lineageos.aperture.models.FlashMode
+import org.lineageos.aperture.models.FlashRouting
 import org.lineageos.aperture.models.GridMode
 import org.lineageos.aperture.models.HardwareKey
 import org.lineageos.aperture.models.HotPixelMode
 import org.lineageos.aperture.models.IslandItem
+import org.lineageos.aperture.models.ManualControlPresets
 import org.lineageos.aperture.models.ManualControls
 import org.lineageos.aperture.models.NoiseReductionMode
 import org.lineageos.aperture.models.PhotoOutputFormat
@@ -154,31 +159,24 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
      */
     val cameraController = LifecycleCameraController(applicationContext)
 
-    private val _slowMotionEnabled = MutableStateFlow(false)
-    val slowMotionEnabled = _slowMotionEnabled.asStateFlow()
-
     private val _slowMotionProfile = MutableStateFlow<SlowMotionProfile?>(null)
     val slowMotionProfile = _slowMotionProfile.asStateFlow()
 
     private val videoRecordingIsSlowMotion = MutableStateFlow(false)
     private val isStoppingVideoRecording = MutableStateFlow(false)
 
+    private val isSlowMotionSelected: Boolean
+        get() = _cameraConfiguration.value?.cameraMode == CameraMode.SLOW_MOTION
+
     val isSlowMotionOwned: Boolean
-        get() = _slowMotionEnabled.value || videoRecordingIsSlowMotion.value
+        get() = isSlowMotionSelected || videoRecordingIsSlowMotion.value
 
-    val isSlowMotionActive = combine(
-        slowMotionEnabled,
-        videoRecordingIsSlowMotion,
-    ) { slowMotionEnabled, videoRecordingIsSlowMotion ->
-        slowMotionEnabled || videoRecordingIsSlowMotion
-    }
-        .stateIn(
-            viewModelScope,
-            started = SharingStarted.Eagerly,
-            initialValue = false,
-        )
-
-    private var slowMotionSession: SlowMotionSession? = null
+    private val _slowMotionSession = MutableStateFlow<SlowMotionSession?>(null)
+    private var slowMotionSession: SlowMotionSession?
+        get() = _slowMotionSession.value
+        set(value) {
+            _slowMotionSession.value = value
+        }
     private var isCleared = false
 
     /**
@@ -228,6 +226,18 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
             scope = viewModelScope,
             started = SharingStarted.Eagerly,
             replay = 1,
+        )
+
+    val isSlowMotionActive = combine(
+        cameraConfiguration,
+        videoRecordingIsSlowMotion,
+    ) { configuration, recording ->
+        configuration.cameraMode == CameraMode.SLOW_MOTION || recording
+    }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.Eagerly,
+            initialValue = false,
         )
 
     private val captureRequestSession = CaptureRequestSession<CameraConfiguration, ManualControls>(
@@ -313,6 +323,71 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
             started = SharingStarted.WhileSubscribed(),
             initialValue = preferencesRepository.lastCameraMode.value,
         )
+
+    private val slowMotionLaunchAllowed = MutableStateFlow(false)
+
+    private var modeSelectionJob: Job? = null
+    private var modeSelectionGeneration = 0L
+
+    data class ModeSelection(
+        val generation: Long,
+        val requested: CameraMode?,
+    )
+
+    private val _modeSelection = MutableStateFlow(ModeSelection(0L, null))
+    val modeSelection = _modeSelection.asStateFlow()
+
+    private data class FlashTarget(
+        val flashMode: FlashMode,
+        val mode: CameraMode,
+        val session: SlowMotionSession?,
+        val recordingSlowMotion: Boolean,
+    )
+
+    private data class AdjacentCameraSnapshot(
+        val source: CameraConfiguration,
+        val cameras: List<Camera>,
+        val modes: List<CameraMode>,
+        val candidates: Map<CameraMode, Camera>,
+    )
+
+    private data class PrefetchInput(
+        val source: CameraConfiguration,
+        val cameras: List<Camera>,
+        val modes: List<CameraMode>,
+        val eligible: Boolean,
+    )
+
+    private var adjacentCameraSnapshot: AdjacentCameraSnapshot? = null
+
+    val availableCameraModes = combine(
+        cameraRepository.cameras,
+        inSingleCaptureMode,
+        slowMotionLaunchAllowed,
+    ) { cameras, singleCapture, allowSlowMotion ->
+        CameraMode.entries.filter { mode ->
+            when {
+                singleCapture && (
+                    mode == CameraMode.PRO ||
+                        mode == CameraMode.SLOW_MOTION
+                ) -> false
+
+                mode == CameraMode.SLOW_MOTION && !allowSlowMotion -> false
+
+                else -> cameras.any { it.supportsCameraMode(mode) }
+            }
+        }
+    }
+        .flowOn(Dispatchers.IO)
+        .stateIn(
+            viewModelScope,
+            SharingStarted.Eagerly,
+            emptyList(),
+        )
+
+    fun setSlowMotionLaunchAllowed(allowed: Boolean) {
+        slowMotionLaunchAllowed.value = allowed
+    }
 
     /**
      * The list of [Camera]s to use for cycling.
@@ -445,15 +520,13 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
         preferencesRepository.photoFlashMode,
         preferencesRepository.videoFlashMode,
         qrFlashMode,
-        isSlowMotionActive,
-    ) { cameraConfiguration, photoFlashMode, videoFlashMode, qrFlashMode, isSlowMotionActive ->
-        when {
-            isSlowMotionActive -> FlashMode.OFF
-            else -> when (cameraConfiguration.cameraMode) {
-                CameraMode.PHOTO -> photoFlashMode
-                CameraMode.VIDEO -> videoFlashMode
-                CameraMode.QR -> qrFlashMode
-            }
+    ) { cameraConfiguration, photoFlashMode, videoFlashMode, qrFlashMode ->
+        when (cameraConfiguration.cameraMode) {
+            CameraMode.PRO,
+            CameraMode.PHOTO -> photoFlashMode
+            CameraMode.VIDEO,
+            CameraMode.SLOW_MOTION -> videoFlashMode
+            CameraMode.QR -> qrFlashMode
         }
     }
         .flowOn(Dispatchers.IO)
@@ -466,27 +539,37 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
     /**
      * The flash mode that will actually be used.
      */
+    private val slowMotionTorchFailed = MutableStateFlow(false)
+
+    private val effectiveWantedFlashMode = combine(
+        wantedFlashMode,
+        slowMotionTorchFailed,
+    ) { wantedFlashMode, torchFailed ->
+        if (torchFailed) FlashMode.OFF else wantedFlashMode
+    }
+        .flowOn(Dispatchers.IO)
+        .stateIn(
+            viewModelScope,
+            started = SharingStarted.Eagerly,
+            initialValue = FlashMode.OFF,
+        )
+
     val flashMode = combine(
         supportedFlashModes,
-        wantedFlashMode,
+        effectiveWantedFlashMode,
         forceTorch,
         cameraConfiguration,
         manualControls,
     ) { supportedFlashModes, wantedFlashMode, forceTorch, cameraConfiguration, manualControls ->
-        if (manualControls != null) {
-            FlashMode.OFF
-        } else {
-            val flashMode = wantedFlashMode.takeIf { it in supportedFlashModes } ?: FlashMode.OFF
-
-            val shouldForceTorch = forceTorch
-                    && cameraConfiguration.cameraMode == CameraMode.PHOTO
-                    && FlashMode.TORCH in cameraConfiguration.camera.supportedFlashModes
-
-            when (shouldForceTorch) {
-                true -> FlashMode.TORCH
-                false -> flashMode
-            }
-        }
+        FlashRouting.effectiveFlashMode(
+            requestedMode = wantedFlashMode,
+            supportedModes = supportedFlashModes,
+            hasManualControls = manualControls != null,
+            forceTorch = forceTorch,
+            mode = cameraConfiguration.cameraMode,
+            cameraSupportsTorch = FlashMode.TORCH in
+                cameraConfiguration.camera.supportedFlashModes,
+        )
     }
         .flowOn(Dispatchers.IO)
         .stateIn(
@@ -504,7 +587,7 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
         manualControls,
         isSlowMotionActive,
     ) { cameraState, cameraMode, manualControls, isSlowMotionActive ->
-        !isSlowMotionActive &&
+        (!isSlowMotionActive || cameraMode == CameraMode.SLOW_MOTION) &&
                 manualControls == null &&
                 (cameraState == CameraState.IDLE || cameraMode == CameraMode.VIDEO)
     }
@@ -515,7 +598,7 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
             initialValue = false
         )
 
-    val isManualControlsButtonEnabled = combine(
+    val isManualControlsEnabled = combine(
         manualControlLimits,
         cameraState,
         captureRequestReady,
@@ -705,14 +788,31 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
         cameraMode,
         cameraState,
         captureRequestReady,
-    ) { cameraMode, cameraState, captureRequestReady ->
+        slowMotionProfile,
+        isStoppingVideoRecording,
+    ) { cameraMode, cameraState, captureRequestReady, slowMotionProfile, isStopping ->
         when (cameraState) {
-            CameraState.IDLE -> cameraMode != CameraMode.PHOTO || captureRequestReady
+            CameraState.IDLE -> when (cameraMode) {
+                CameraMode.PHOTO,
+                CameraMode.PRO -> captureRequestReady
+
+                CameraMode.VIDEO -> true
+
+                CameraMode.SLOW_MOTION ->
+                    slowMotionProfile != null && !isStopping
+
+                CameraMode.QR -> false
+            }
+
             CameraState.COUNTDOWN -> cameraMode == CameraMode.VIDEO
-            CameraState.TAKING_PHOTO -> false
+            CameraState.TAKING_PHOTO,
             CameraState.PRE_RECORDING_VIDEO -> false
-            CameraState.RECORDING_VIDEO -> true
-            CameraState.RECORDING_VIDEO_PAUSED -> true
+
+            CameraState.RECORDING_VIDEO ->
+                cameraMode.isVideo && !isStopping
+
+            CameraState.RECORDING_VIDEO_PAUSED ->
+                cameraMode == CameraMode.VIDEO && !isStopping
         }
     }
         .flowOn(Dispatchers.IO)
@@ -1028,34 +1128,36 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
                         )
                     )
                 }
+            }
 
-                when (cameraConfiguration) {
-                    is CameraConfiguration.Photo -> {
-                        when (cameraConfiguration.photoOutputFormat) {
-                            PhotoOutputFormat.JPEG -> {}
+            when (cameraConfiguration) {
+                is CameraConfiguration.Photo -> {
+                    when (cameraConfiguration.photoOutputFormat) {
+                        PhotoOutputFormat.JPEG -> {}
 
-                            PhotoOutputFormat.JPEG_ULTRA_HDR -> add(
-                                IslandItem.PhotoJpegUltraHdr
-                            )
+                        PhotoOutputFormat.JPEG_ULTRA_HDR -> add(
+                            IslandItem.PhotoJpegUltraHdr
+                        )
 
-                            PhotoOutputFormat.RAW -> add(
-                                IslandItem.PhotoRawEnabled(false)
-                            )
+                        PhotoOutputFormat.RAW -> add(
+                            IslandItem.PhotoRawEnabled(false)
+                        )
 
-                            PhotoOutputFormat.RAW_JPEG -> add(
-                                IslandItem.PhotoRawEnabled(true)
-                            )
-                        }
+                        PhotoOutputFormat.RAW_JPEG -> add(
+                            IslandItem.PhotoRawEnabled(true)
+                        )
                     }
-
-                    is CameraConfiguration.Video -> {
-                        if (!videoMicMode) {
-                            add(IslandItem.VideoMicMuted)
-                        }
-                    }
-
-                    is CameraConfiguration.Qr -> {}
                 }
+
+                is CameraConfiguration.Video -> {
+                    if (cameraConfiguration.cameraMode == CameraMode.SLOW_MOTION ||
+                        !videoMicMode
+                    ) {
+                        add(IslandItem.VideoMicMuted)
+                    }
+                }
+
+                is CameraConfiguration.Qr -> {}
             }
         }
     }
@@ -1069,8 +1171,42 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
     init {
         viewModelScope.launch {
             launch {
-                flashMode.collectLatest { flashMode ->
-                    cameraController.flashMode = flashMode
+                combine(
+                    flashMode,
+                    cameraConfiguration,
+                    _slowMotionSession,
+                    videoRecordingIsSlowMotion,
+                ) { flashMode, configuration, session, recordingSlowMotion ->
+                    FlashTarget(
+                        flashMode = flashMode,
+                        mode = configuration.cameraMode,
+                        session = session,
+                        recordingSlowMotion = recordingSlowMotion,
+                    )
+                }.collectLatest { target ->
+                    val highSpeedOwner = FlashRouting.isHighSpeedOwner(
+                        target.mode,
+                        target.session != null,
+                        target.recordingSlowMotion,
+                    )
+                    if (highSpeedOwner) {
+                        if (target.session != null && target.mode == CameraMode.SLOW_MOTION) {
+                            val desiredTorch = target.flashMode == FlashMode.TORCH
+                            val applied = target.session.setTorchEnabled(desiredTorch)
+                            if (FlashRouting.shouldSuppressTorchFailure(
+                                    desiredTorch = desiredTorch,
+                                    applied = applied,
+                                    sessionStillActive =
+                                        _slowMotionSession.value === target.session,
+                                    latestFlashIsTorch = flashMode.value == FlashMode.TORCH,
+                                )
+                            ) {
+                                slowMotionTorchFailed.value = true
+                            }
+                        }
+                    } else {
+                        cameraController.flashMode = target.flashMode
+                    }
                 }
             }
 
@@ -1084,6 +1220,63 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
                     if (exposureCompensationIndex != null) {
                         cameraController.cameraControl?.setExposureCompensationIndex(
                             exposureCompensationIndex
+                        )
+                    }
+                }
+            }
+
+            launch {
+                val eligibility = combine(
+                    cameraState,
+                    captureRequestReady,
+                    inSingleCaptureMode,
+                    isStoppingVideoRecording,
+                    videoRecordingIsSlowMotion,
+                ) { state, ready, singleCapture, stopping, recordingSlowMotion ->
+                    state == CameraState.IDLE &&
+                        ready &&
+                        !singleCapture &&
+                        !stopping &&
+                        !recordingSlowMotion
+                }
+
+                combine(
+                    cameraConfiguration,
+                    cameraRepository.cameras,
+                    availableCameraModes,
+                    eligibility,
+                ) { configuration, cameras, modes, eligible ->
+                    PrefetchInput(configuration, cameras, modes, eligible)
+                }.collectLatest { input ->
+                    adjacentCameraSnapshot = null
+
+                    if (!input.eligible || input.source.cameraMode == CameraMode.SLOW_MOTION) {
+                        return@collectLatest
+                    }
+
+                    val snapshot = try {
+                        withContext(Dispatchers.IO) {
+                            prepareAdjacentCameras(
+                                input.source,
+                                input.cameras,
+                                input.modes,
+                            )
+                        }
+                    } catch (e: kotlin.coroutines.cancellation.CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.w(LOG_TAG, "Unable to prepare adjacent cameras", e)
+                        null
+                    } ?: return@collectLatest
+
+                    if (_cameraConfiguration.value === input.source &&
+                        availableCameraModes.value == input.modes &&
+                        cameraRepository.cameras.replayCache.lastOrNull() === input.cameras
+                    ) {
+                        adjacentCameraSnapshot = snapshot
+                        Log.d(
+                            LOG_TAG,
+                            "Prepared adjacent camera candidates: ${snapshot.candidates.keys}",
                         )
                     }
                 }
@@ -1139,17 +1332,57 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
             return true
         }
 
-        val cameraMode = initialCameraMode
+        val requestedMode = initialCameraMode
         val cameraFacing = initialCameraFacing
 
-        val camera = getSuitableCamera(
-            cameraMode = cameraMode,
+        val effectiveMode = when (requestedMode) {
+            CameraMode.SLOW_MOTION ->
+                if (slowMotionLaunchAllowed.value) CameraMode.SLOW_MOTION else CameraMode.VIDEO
+
+            else -> requestedMode
+        }
+
+        var camera = getSuitableCamera(
+            cameraMode = effectiveMode,
             cameraFacing = cameraFacing,
-        ) ?: return false
+        )
+        var resolvedMode = effectiveMode
+
+        if (camera == null && effectiveMode == CameraMode.VIDEO) {
+            resolvedMode = CameraMode.PHOTO
+            camera = getSuitableCamera(
+                cameraMode = resolvedMode,
+                cameraFacing = cameraFacing,
+            )
+        }
+        if (camera == null && effectiveMode == CameraMode.SLOW_MOTION) {
+            resolvedMode = CameraMode.VIDEO
+            camera = getSuitableCamera(
+                cameraMode = resolvedMode,
+                cameraFacing = cameraFacing,
+            )
+            if (camera == null) {
+                resolvedMode = CameraMode.PHOTO
+                camera = getSuitableCamera(
+                    cameraMode = resolvedMode,
+                    cameraFacing = cameraFacing,
+                )
+            }
+        }
+        if (camera == null && effectiveMode == CameraMode.PRO) {
+            resolvedMode = CameraMode.PHOTO
+            camera = getSuitableCamera(
+                cameraMode = resolvedMode,
+                cameraFacing = cameraFacing,
+            )
+        }
+        if (camera == null) {
+            return false
+        }
 
         val cameraConfiguration = createInitialCameraConfiguration(
             camera = camera,
-            cameraMode = cameraMode,
+            cameraMode = resolvedMode,
         )
 
         publishCameraConfiguration(cameraConfiguration)
@@ -1182,8 +1415,11 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
         camera: Camera,
     ): Boolean {
         if (isSlowMotionOwned) {
-            requestSlowMotionExit()
-            if (isSlowMotionOwned) return false
+            return false
+        }
+
+        if (!camera.supportsCameraMode(_cameraConfiguration.value?.cameraMode ?: return false)) {
+            return false
         }
 
         return updateConfiguration<CameraConfiguration> { cameraConfiguration ->
@@ -1332,13 +1568,23 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
             return
         }
 
-        val activeSlowMotionSession = if (_slowMotionEnabled.value) {
+        val configuration = _cameraConfiguration.value
+        if (configuration == null || !configuration.cameraMode.isVideo) {
+            return
+        }
+
+        val activeSlowMotionSession = if (configuration.cameraMode == CameraMode.SLOW_MOTION) {
             slowMotionSession ?: run {
-                onSlowMotionUnavailable()
+                emitEvent(Event.SlowMotionError)
                 return
             }
         } else {
             null
+        }
+
+        if (activeSlowMotionSession == null && configuration.cameraMode == CameraMode.SLOW_MOTION) {
+            emitEvent(Event.SlowMotionError)
+            return
         }
 
         // Disallow state changes while we are about to prepare for recording video
@@ -1377,7 +1623,7 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
                 ) {
                     return@launch
                 }
-                if (activeSlowMotionSession == null && _slowMotionEnabled.value) {
+                if (activeSlowMotionSession == null && configuration.cameraMode == CameraMode.SLOW_MOTION) {
                     return@launch
                 }
 
@@ -1596,18 +1842,20 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
                 Log.w(LOG_TAG, "Unable to play stop video sound", e)
             }
             try {
+                var exitToVideo = false
                 if (lifetime.generation == videoRecordingGeneration) {
+                    exitToVideo = pendingSlowMotionExit
+                    pendingSlowMotionExit = false
                     cameraState.value = CameraState.IDLE
                     videoRecording.value = null
                     videoRecordingIsSlowMotion.value = false
                     if (lifetime.isSlowMotion) {
                         videoRecordingDuration.value = 0L
                     }
-                    if (pendingSlowMotionExit) {
-                        pendingSlowMotionExit = false
-                        _slowMotionEnabled.value = false
-                    }
                     isStoppingVideoRecording.value = false
+                }
+                if (exitToVideo && !isCleared) {
+                    exitSlowMotionToVideo(persistSelection = true)
                 }
             } finally {
                 lifetime.dispose()
@@ -1615,33 +1863,69 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
         }
     }
 
-    fun enterSlowMotion(allowUnlockedOrdinaryLaunch: Boolean): Boolean {
-        if (!allowUnlockedOrdinaryLaunch ||
-            inSingleCaptureMode.value ||
-            cameraState.value != CameraState.IDLE ||
-            !_captureRequestReady.value ||
-            isSlowMotionOwned
+    private suspend fun exitSlowMotionToVideo(
+        persistSelection: Boolean,
+        force: Boolean = false,
+    ): Boolean {
+        val currentConfiguration = _cameraConfiguration.value ?: return false
+        if (currentConfiguration.cameraMode != CameraMode.SLOW_MOTION) {
+            return false
+        }
+        if (inSingleCaptureMode.value) {
+            return false
+        }
+        if (!force &&
+            (cameraState.value != CameraState.IDLE || isStoppingVideoRecording.value)
         ) {
             return false
         }
-
-        val configuration = _cameraConfiguration.value as? CameraConfiguration.Video
-            ?: return false
-
-        if (configuration.extensionMode != ExtensionMode.NONE ||
-            configuration.camera.slowMotionProfiles.isEmpty()
-        ) {
+        val camera = currentConfiguration.camera.takeIf {
+            it.supportsCameraMode(CameraMode.VIDEO)
+        } ?: getSuitableCamera(
+            CameraMode.VIDEO,
+            currentConfiguration.camera.cameraFacing,
+        ) ?: return false
+        if (!rebindMutex.tryLock()) {
             return false
         }
+        return try {
+            val latestConfiguration = _cameraConfiguration.value ?: return false
+            if (latestConfiguration.cameraMode != CameraMode.SLOW_MOTION ||
+                latestConfiguration !== currentConfiguration
+            ) {
+                return false
+            }
+            if (camera.cameraFacing != latestConfiguration.camera.cameraFacing) {
+                preferencesRepository.lastCameraFacing.value = camera.cameraFacing
+            }
+            if (persistSelection) {
+                preferencesRepository.lastCameraMode.value = CameraMode.VIDEO
+            }
+            publishCameraConfiguration(
+                createInitialCameraConfiguration(
+                    camera = camera,
+                    cameraMode = CameraMode.VIDEO,
+                )
+            )
+            true
+        } finally {
+            rebindMutex.unlock()
+        }
+    }
 
-        forceTorch.value = false
-        videoRecordingDuration.value = 0L
-        _slowMotionEnabled.value = true
-        return true
+    fun isCurrentSlowMotionBinding(bindingRevision: Long): Boolean {
+        val state = captureRequestState.value ?: return false
+        return isSlowMotionSelected &&
+                state.configurationRevision == bindingRevision &&
+                isCurrentCaptureRequestState(
+                    bindingRevision,
+                    state,
+                    state.configuration,
+                )
     }
 
     fun requestSlowMotionExit() {
-        if (!_slowMotionEnabled.value || pendingSlowMotionExit) {
+        if (!isSlowMotionSelected || pendingSlowMotionExit) {
             return
         }
 
@@ -1654,34 +1938,48 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
         if (cameraState.value == CameraState.PRE_RECORDING_VIDEO) {
             cancelPendingVideoStart()
         }
-        _slowMotionEnabled.value = false
+        viewModelScope.launch {
+            exitSlowMotionToVideo(persistSelection = true)
+        }
     }
 
     fun interruptSlowMotion() {
-        if (!_slowMotionEnabled.value && !videoRecordingIsSlowMotion.value) {
+        if (!isSlowMotionOwned) {
             return
         }
 
         cancelPendingVideoStart()
         stopSlowMotionRecordingIfActive()
         pendingSlowMotionExit = false
-        _slowMotionEnabled.value = false
+        viewModelScope.launch {
+            exitSlowMotionToVideo(persistSelection = false, force = true)
+        }
     }
 
-    fun onSlowMotionUnavailable() {
+    fun onSlowMotionUnavailable(bindingRevision: Long? = null) {
+        if (bindingRevision != null && !isCurrentSlowMotionBinding(bindingRevision)) {
+            return
+        }
+        val wasSelected = isSlowMotionSelected
         cancelPendingVideoStart()
         stopSlowMotionRecordingIfActive()
         pendingSlowMotionExit = false
-        if (_slowMotionEnabled.value) {
-            _slowMotionEnabled.value = false
+        if (wasSelected) {
             emitEvent(Event.SlowMotionError)
+            viewModelScope.launch {
+                exitSlowMotionToVideo(persistSelection = true, force = true)
+            }
         }
     }
 
-    fun onSlowMotionSessionBound(session: SlowMotionSession): Boolean {
-        if (!_slowMotionEnabled.value) {
+    fun onSlowMotionSessionBound(
+        session: SlowMotionSession,
+        bindingRevision: Long,
+    ): Boolean {
+        if (!isCurrentSlowMotionBinding(bindingRevision)) {
             return false
         }
+        slowMotionTorchFailed.value = false
         slowMotionSession = session
         _slowMotionProfile.value = session.profile
         return true
@@ -1692,6 +1990,7 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
             return
         }
         slowMotionSession = null
+        slowMotionTorchFailed.value = false
         _slowMotionProfile.value = null
         cancelPendingVideoStart()
         stopSlowMotionRecordingIfActive()
@@ -1715,12 +2014,12 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
      */
     fun flipCamera(): Boolean {
         if (isSlowMotionOwned) {
-            requestSlowMotionExit()
-            if (isSlowMotionOwned) return false
+            return false
         }
 
         return updateConfiguration<CameraConfiguration> { cameraConfiguration ->
             val cameraForCycling = camerasForCycling.value
+            val currentMode = cameraConfiguration.cameraMode
 
             val cameraFacing = cameraForCycling.keys.sortedWith(
                 cameraFacingComparator
@@ -1728,8 +2027,14 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
 
             val camera = when (cameraFacing) {
                 CameraFacing.UNKNOWN -> null
-                CameraFacing.FRONT -> cameraRepository.mainFrontCamera
-                CameraFacing.BACK -> cameraRepository.mainBackCamera
+                CameraFacing.FRONT -> cameraRepository.mainFrontCamera?.takeIf {
+                    it.supportsCameraMode(currentMode)
+                }
+
+                CameraFacing.BACK -> cameraRepository.mainBackCamera?.takeIf {
+                    it.supportsCameraMode(currentMode)
+                }
+
                 CameraFacing.EXTERNAL -> null
             } ?: cameraForCycling[cameraFacing]?.firstOrNull() ?: error(
                 "Camera with facing $cameraFacing not available"
@@ -1741,38 +2046,153 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
 
             createInitialCameraConfiguration(
                 camera = camera,
-                cameraMode = cameraConfiguration.cameraMode,
+                cameraMode = currentMode,
             )
         }
     }
 
     fun setCameraMode(
         cameraMode: CameraMode,
-    ) = viewModelScope.launch {
-        if (isSlowMotionOwned) {
-            return@launch
+    ): Job {
+        val generation = ++modeSelectionGeneration
+        modeSelectionJob?.cancel()
+        _modeSelection.value = ModeSelection(
+            generation,
+            cameraMode,
+        )
+
+        return viewModelScope.launch {
+            try {
+                applyCameraMode(cameraMode, generation)
+            } finally {
+                if (generation == modeSelectionGeneration) {
+                    _modeSelection.value = ModeSelection(
+                        generation,
+                        null,
+                    )
+                }
+            }
+        }.also {
+            modeSelectionJob = it
         }
-        updateConfiguration<CameraConfiguration> { cameraConfiguration ->
-            if (cameraConfiguration.cameraMode == cameraMode) {
-                return@updateConfiguration cameraConfiguration
+    }
+
+    private suspend fun applyCameraMode(
+        cameraMode: CameraMode,
+        generation: Long,
+    ) {
+        while (true) {
+            currentCoroutineContext().ensureActive()
+
+            if (generation != modeSelectionGeneration ||
+                inSingleCaptureMode.value ||
+                cameraMode == CameraMode.SLOW_MOTION && !slowMotionLaunchAllowed.value ||
+                cameraState.value != CameraState.IDLE ||
+                isStoppingVideoRecording.value ||
+                videoRecordingIsSlowMotion.value
+            ) {
+                return
             }
 
-            val camera = cameraConfiguration.camera.takeIf {
-                it.supportsCameraMode(cameraMode)
-            } ?: getSuitableCamera(
+            val currentConfiguration = _cameraConfiguration.value ?: return
+            if (currentConfiguration.cameraMode == cameraMode) {
+                return
+            }
+
+            val inventorySnapshot = cameraRepository.cameras.replayCache.lastOrNull()
+            val currentCamera = currentConfiguration.camera.takeIf {
+                (inventorySnapshot == null ||
+                    inventorySnapshot.any { candidate -> candidate === it }) &&
+                    it.supportsCameraMode(cameraMode)
+            }
+
+            val preparedCamera = adjacentCameraSnapshot
+                ?.takeIf {
+                    it.source === currentConfiguration &&
+                        it.modes == availableCameraModes.value &&
+                        cameraRepository.cameras.replayCache.lastOrNull() === it.cameras
+                }
+                ?.candidates
+                ?.get(cameraMode)
+                ?.takeIf { candidate ->
+                    candidate.supportsCameraMode(cameraMode) &&
+                        cameraRepository.cameras.replayCache.lastOrNull()
+                            ?.any { it === candidate } == true
+                }
+
+            val camera = currentCamera ?: preparedCamera ?: getSuitableCamera(
                 cameraMode,
-                cameraConfiguration.camera.cameraFacing,
+                currentConfiguration.camera.cameraFacing,
             ) ?: run {
                 Log.e(LOG_TAG, "No camera supports the requested camera mode $cameraMode")
-                return@updateConfiguration cameraConfiguration
+                return
             }
 
-            preferencesRepository.lastCameraMode.value = cameraMode
+            currentCoroutineContext().ensureActive()
+            if (generation != modeSelectionGeneration) {
+                return
+            }
+            if (_cameraConfiguration.value !== currentConfiguration) {
+                continue
+            }
 
-            createInitialCameraConfiguration(
-                camera = camera,
-                cameraMode = cameraMode,
-            )
+            var retry = false
+            val applied = rebindMutex.withLock {
+                currentCoroutineContext().ensureActive()
+
+                if (generation != modeSelectionGeneration ||
+                    inSingleCaptureMode.value ||
+                    isStoppingVideoRecording.value ||
+                    videoRecordingIsSlowMotion.value ||
+                    cameraMode == CameraMode.SLOW_MOTION &&
+                    !slowMotionLaunchAllowed.value ||
+                    !canRestartCamera()
+                ) {
+                    return@withLock false
+                }
+
+                val latestConfiguration = _cameraConfiguration.value
+                    ?: return@withLock false
+                if (latestConfiguration !== currentConfiguration) {
+                    retry = true
+                    return@withLock false
+                }
+                if (latestConfiguration.cameraMode == cameraMode) {
+                    return@withLock true
+                }
+
+                val latestInventory = cameraRepository.cameras.replayCache.lastOrNull()
+                if (latestInventory != null &&
+                    latestInventory.none { candidate -> candidate === camera }
+                ) {
+                    retry = true
+                    return@withLock false
+                }
+
+                if (camera.cameraFacing != latestConfiguration.camera.cameraFacing) {
+                    preferencesRepository.lastCameraFacing.value = camera.cameraFacing
+                }
+                preferencesRepository.lastCameraMode.value = cameraMode
+                if (cameraMode == CameraMode.SLOW_MOTION) {
+                    forceTorch.value = false
+                    videoRecordingDuration.value = 0L
+                }
+
+                publishCameraConfiguration(
+                    createInitialCameraConfiguration(
+                        camera = camera,
+                        cameraMode = cameraMode,
+                    )
+                )
+                true
+            }
+
+            if (applied) {
+                return
+            }
+            if (!retry || generation != modeSelectionGeneration) {
+                return
+            }
         }
     }
 
@@ -1780,16 +2200,24 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
      * Switch to the previous camera mode.
      */
     fun previousCameraMode() {
-        if (isSlowMotionOwned) return
-        cameraMode.value.previous()?.let { setCameraMode(it) }
+        if (inSingleCaptureMode.value) return
+
+        val current = _cameraConfiguration.value?.cameraMode ?: return
+        availableCameraModes.value.previous(current)?.let {
+            setCameraMode(it)
+        }
     }
 
     /**
      * Switch to the next camera mode.
      */
     fun nextCameraMode() {
-        if (isSlowMotionOwned) return
-        cameraMode.value.next()?.let { setCameraMode(it) }
+        if (inSingleCaptureMode.value) return
+
+        val current = _cameraConfiguration.value?.cameraMode ?: return
+        availableCameraModes.value.next(current)?.let {
+            setCameraMode(it)
+        }
     }
 
     /**
@@ -1799,11 +2227,17 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
      * @return true if the flash mode was changed, false otherwise
      */
     fun cycleFlashMode(forceTorch: Boolean): Boolean {
-        if (isSlowMotionOwned || _manualControls.value != null) {
+        val cameraConfiguration = _cameraConfiguration.value ?: return false
+        val mode = cameraConfiguration.cameraMode
+        if ((isSlowMotionOwned && mode != CameraMode.SLOW_MOTION) ||
+            _manualControls.value != null
+        ) {
             return false
         }
-
-        val cameraConfiguration = _cameraConfiguration.value ?: return false
+        if (mode == CameraMode.SLOW_MOTION && cameraState.value != CameraState.IDLE) {
+            return false
+        }
+        slowMotionTorchFailed.value = false
 
         // Long-press is supported only on photo mode and if torch mode is available
         val forceTorchAvailable = cameraConfiguration.cameraMode == CameraMode.PHOTO
@@ -1825,10 +2259,15 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
                     this.forceTorch.value = false
                 }
 
-                false -> supportedFlashModes.value.toList().next(flashMode.value)?.let {
+                false -> FlashRouting.nextSupportedMode(
+                    supportedFlashModes.value,
+                    flashMode.value,
+                )?.let {
                     when (cameraConfiguration.cameraMode) {
-                        CameraMode.PHOTO -> preferencesRepository.photoFlashMode.value = it
-                        CameraMode.VIDEO -> preferencesRepository.videoFlashMode.value = it
+                        CameraMode.PHOTO,
+                        CameraMode.PRO -> preferencesRepository.photoFlashMode.value = it
+                        CameraMode.VIDEO,
+                        CameraMode.SLOW_MOTION -> preferencesRepository.videoFlashMode.value = it
                         CameraMode.QR -> qrFlashMode.value = it
                     }
                 }
@@ -1880,7 +2319,9 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
      * Cycle the extension mode.
      */
     fun cycleExtensionMode(): Boolean {
-        if (_manualControls.value != null) {
+        if (_manualControls.value != null ||
+            _cameraConfiguration.value?.cameraMode != CameraMode.PHOTO
+        ) {
             return false
         }
 
@@ -2038,12 +2479,48 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
         this.exposureCompensationLevel.value = exposureCompensationLevel
     }
 
+    internal fun cycleManualControl(
+        parameter: ManualControlPresets.Parameter,
+        expectedRevision: Long,
+    ): Boolean {
+        val state = _captureRequestState.value ?: return false
+        val configuration = _cameraConfiguration.value ?: return false
+        val current = _manualControls.value
+
+        if (state.revision != expectedRevision ||
+            state.configuration !== configuration ||
+            state.manualControls != current ||
+            configuration.cameraMode != CameraMode.PRO ||
+            cameraState.value != CameraState.IDLE ||
+            !_captureRequestReady.value ||
+            isSlowMotionOwned ||
+            inSingleCaptureMode.value
+        ) {
+            return false
+        }
+
+        val limits = manualLimits(configuration) ?: return false
+        if (current != null && !limits.contains(current)) {
+            return false
+        }
+
+        val presets = ManualControlPresets(limits)
+        if (!presets.supports(parameter)) {
+            return false
+        }
+
+        return setManualControls(presets.next(parameter, current))
+    }
+
     fun setManualControls(controls: ManualControls?): Boolean {
         if (cameraState.value != CameraState.IDLE || !_captureRequestReady.value) {
             return false
         }
 
         val configuration = _cameraConfiguration.value ?: return false
+        if (configuration.cameraMode != CameraMode.PRO) {
+            return false
+        }
 
         if (controls != null) {
             val limits = manualLimits(configuration) ?: return false
@@ -2209,6 +2686,57 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
         _event.emit(event)
     }
 
+    private fun prepareAdjacentCameras(
+        source: CameraConfiguration,
+        cameras: List<Camera>,
+        modes: List<CameraMode>,
+    ): AdjacentCameraSnapshot? {
+        if (source.cameraMode !in modes) {
+            return null
+        }
+
+        val candidates = buildMap<CameraMode, Camera>(2) {
+            for (mode in FlashRouting.adjacentModes(modes, source.cameraMode)) {
+                val camera = resolveCompatibleCamera(
+                    cameras = cameras,
+                    cameraMode = mode,
+                    cameraFacing = source.camera.cameraFacing,
+                    preferredCamera = source.camera,
+                ) ?: continue
+                put(mode, camera)
+            }
+        }
+
+        return AdjacentCameraSnapshot(
+            source = source,
+            cameras = cameras,
+            modes = modes,
+            candidates = candidates,
+        )
+    }
+
+    private fun resolveCompatibleCamera(
+        cameras: List<Camera>,
+        cameraMode: CameraMode,
+        cameraFacing: CameraFacing,
+        preferredCamera: Camera? = null,
+    ): Camera? {
+        if (preferredCamera != null &&
+            cameras.any { it === preferredCamera } &&
+            preferredCamera.supportsCameraMode(cameraMode)
+        ) {
+            return preferredCamera
+        }
+
+        val compatible = cameras.filter { camera ->
+            camera.supportsCameraMode(cameraMode)
+        }
+
+        return compatible.firstOrNull { camera ->
+            camera.cameraFacing == cameraFacing
+        } ?: compatible.firstOrNull()
+    }
+
     /**
      * Get a suitable [Camera] for the provided [CameraFacing] and the current [CameraMode].
      *
@@ -2219,16 +2747,11 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
     private suspend fun getSuitableCamera(
         cameraMode: CameraMode,
         cameraFacing: CameraFacing,
-    ): Camera? {
-        val compatibleCameras = cameraRepository.cameras.first()
-            .filter { camera ->
-                camera.supportsCameraMode(cameraMode)
-            }
-
-        return compatibleCameras.firstOrNull { camera ->
-            camera.cameraFacing == cameraFacing
-        } ?: compatibleCameras.firstOrNull()
-    }
+    ): Camera? = resolveCompatibleCamera(
+        cameras = cameraRepository.cameras.first(),
+        cameraMode = cameraMode,
+        cameraFacing = cameraFacing,
+    )
 
     @androidx.annotation.OptIn(ExperimentalZeroShutterLag::class)
     private fun manualLimits(
@@ -2236,6 +2759,10 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
     ): ManualControls.Limits? {
         val photo = configuration as? CameraConfiguration.Photo
             ?: return null
+
+        if (photo.cameraMode != CameraMode.PRO) {
+            return null
+        }
 
         if (inSingleCaptureMode.value ||
             photo.extensionMode != ExtensionMode.NONE ||
@@ -2304,26 +2831,37 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
         camera: Camera,
         cameraMode: CameraMode,
     ) = when (cameraMode) {
-        CameraMode.PHOTO -> {
+        CameraMode.PHOTO, CameraMode.PRO -> {
+            val isPro = cameraMode == CameraMode.PRO
             // Enable ZSL when requested by the user and supported by the camera
             val photoCaptureMode = when (
-                val photoCaptureMode = preferencesRepository.photoCaptureMode.value
+                val requestedCaptureMode = preferencesRepository.photoCaptureMode.value
             ) {
                 ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY -> when (
-                    preferencesRepository.enableZsl.value && camera.supportsZsl
+                    !isPro &&
+                            preferencesRepository.enableZsl.value &&
+                            camera.supportsZsl
                 ) {
                     true -> ImageCapture.CAPTURE_MODE_ZERO_SHUTTER_LAG
                     false -> ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY
                 }
 
-                else -> photoCaptureMode
+                ImageCapture.CAPTURE_MODE_ZERO_SHUTTER_LAG -> {
+                    if (isPro) {
+                        ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY
+                    } else {
+                        requestedCaptureMode
+                    }
+                }
+
+                else -> requestedCaptureMode
             }
 
             val usePhotoJpegUltraHdr = preferencesRepository.usePhotoJpegUltraHdr.value
             val enableRawImageCapture = preferencesRepository.enableRawImageCapture.value
             val disableJpegWithRaw = preferencesRepository.disableJpegWithRaw.value
             val photoOutputFormat = when {
-                inSingleCaptureMode.value -> PhotoOutputFormat.JPEG
+                isPro || inSingleCaptureMode.value -> PhotoOutputFormat.JPEG
 
                 enableRawImageCapture
                         && disableJpegWithRaw
@@ -2344,7 +2882,12 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
 
             CameraConfiguration.Photo(
                 camera = camera,
-                extensionMode = preferencesRepository.photoEffect.value,
+                cameraMode = cameraMode,
+                extensionMode = if (isPro) {
+                    ExtensionMode.NONE
+                } else {
+                    preferencesRepository.photoEffect.value
+                },
                 camera2Options = buildPhotoCamera2Options(camera, photoCaptureMode),
                 photoCaptureMode = photoCaptureMode,
                 photoAspectRatio = preferencesRepository.photoAspectRatio.value,
@@ -2353,7 +2896,7 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
             )
         }
 
-        CameraMode.VIDEO -> {
+        CameraMode.VIDEO, CameraMode.SLOW_MOTION -> {
             val videoQuality = preferencesRepository.videoQuality.value.takeIf {
                 camera.supportedVideoQualities.contains(it)
             } ?: camera.supportedVideoQualities.keys.firstOrNull() ?: error(
@@ -2376,6 +2919,7 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
 
             CameraConfiguration.Video(
                 camera = camera,
+                cameraMode = cameraMode,
                 camera2Options = buildVideoCamera2Options(camera),
                 videoQuality = videoQuality,
                 videoFrameRate = videoFrameRate,
@@ -2494,9 +3038,14 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
      *   return a new one.
      */
     private inline fun <reified T : CameraConfiguration> updateConfiguration(
+        allowSlowMotionExit: Boolean = false,
         block: (T) -> CameraConfiguration,
     ): Boolean {
-        if (isSlowMotionOwned || !canRestartCamera()) {
+        if (videoRecordingIsSlowMotion.value ||
+            isStoppingVideoRecording.value ||
+            (isSlowMotionSelected && !allowSlowMotionExit) ||
+            !canRestartCamera()
+        ) {
             return false
         }
 

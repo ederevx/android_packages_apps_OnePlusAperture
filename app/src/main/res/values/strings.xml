@@ -17,7 +17,10 @@
     <string name="gallery_button_description">Gallery</string>
     <string name="google_lens_button_description">Open Google Lens</string>
     <string name="image_view_description">Image preview</string>
-    <string name="pro_button_description">Pro settings</string>
+    <string name="pro_button_description">Camera options</string>
+    <string name="pro_options_description">Pro camera options</string>
+    <string name="pro_options_expand">Show Pro controls</string>
+    <string name="pro_options_collapse">Hide Pro controls</string>
     <string name="shutter_button_description">Shutter</string>
     <string name="video_recording_state_button_description">Pause/resume video recording</string>
 
@@ -59,6 +62,21 @@
     <string name="manual_exposure_content_description">Manual exposure, ISO %1$d, shutter speed %2$s</string>
     <string name="manual_exposure_auto">Auto</string>
     <string name="manual_exposure_apply">Apply</string>
+    <string name="manual_iso_auto">ISO AUTO</string>
+    <string name="manual_shutter_auto">SHUTTER AUTO</string>
+    <string name="manual_shutter_value">SHUTTER\n%1$s</string>
+    <string name="manual_wb_auto">WB AUTO</string>
+    <string name="manual_wb_value">WB\n%1$s</string>
+    <string name="manual_focus_auto">FOCUS AUTO</string>
+    <string name="manual_focus_inf">FOCUS ∞</string>
+    <string name="manual_focus_value">FOCUS\n%1$.2f D</string>
+    <string name="manual_wb_incandescent_short">INCAND.</string>
+    <string name="manual_wb_fluorescent_short">FLUOR.</string>
+    <string name="manual_wb_warm_fluorescent_short">WARM FL.</string>
+    <string name="manual_wb_daylight_short">DAYLIGHT</string>
+    <string name="manual_wb_cloudy_short">CLOUDY</string>
+    <string name="manual_wb_twilight_short">TWILIGHT</string>
+    <string name="manual_wb_shade_short">SHADE</string>
     <string name="manual_white_balance">White balance</string>
     <string name="white_balance_incandescent">Incandescent</string>
     <string name="white_balance_fluorescent">Fluorescent</string>
@@ -291,6 +309,8 @@
     <string name="camera_mode_photo">Photo</string>
     <string name="camera_mode_video">Video</string>
     <string name="camera_mode_qr">Scan</string>
+    <string name="camera_mode_pro">Pro</string>
+    <string name="camera_mode_slow_motion">Slow Mo</string>
 
     <!-- Video dynamic ranges -->
     <string name="video_dynamic_range_sdr" translatable="false">SDR</string>
@@ -299,6 +319,11 @@
     <string name="video_dynamic_range_hdr10_plus_10_bit" translatable="false">HDR10+ (10 bit)</string>
     <string name="video_dynamic_range_dolby_vision_10_bit" translatable="false">Dolby Vision (10 bit)</string>
     <string name="video_dynamic_range_dolby_vision_8_bit" translatable="false">Dolby Vision (8 bit)</string>
+    <string name="video_dynamic_range_hlg_short" translatable="false">HLG 10</string>
+    <string name="video_dynamic_range_hdr10_short" translatable="false">HDR10</string>
+    <string name="video_dynamic_range_hdr10_plus_short" translatable="false">HDR10+</string>
+    <string name="video_dynamic_range_dolby_vision_10_short" translatable="false">DV 10</string>
+    <string name="video_dynamic_range_dolby_vision_8_short" translatable="false">DV 8</string>
 
     <!-- Video mirror mode -->
     <string name="video_mirror_mode_off">Off</string>

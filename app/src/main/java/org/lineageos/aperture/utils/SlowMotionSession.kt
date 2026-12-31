@@ -7,6 +7,7 @@ package org.lineageos.aperture.utils
 
 import android.content.Context
 import android.util.Log
+import androidx.camera.core.Camera
 import androidx.camera.core.CameraInfo
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.DynamicRange
@@ -20,6 +21,10 @@ import androidx.camera.video.QualitySelector
 import androidx.camera.video.Recorder
 import androidx.camera.video.VideoCapture
 import androidx.lifecycle.LifecycleOwner
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.guava.await
+import kotlinx.coroutines.withTimeoutOrNull
 import org.lineageos.aperture.models.SlowMotionProfile
 
 /**
@@ -32,6 +37,8 @@ class SlowMotionSession private constructor(
     private val config: HighSpeedVideoSessionConfig,
 ) {
     private val recorder: Recorder = videoCapture.output
+    private var boundCamera: Camera? = null
+    private var tearingDown = false
 
     fun attachPreview(surfaceProvider: Preview.SurfaceProvider) {
         preview.setSurfaceProvider(surfaceProvider)
@@ -45,10 +52,49 @@ class SlowMotionSession private constructor(
         provider: ProcessCameraProvider,
         lifecycleOwner: LifecycleOwner,
         cameraSelector: CameraSelector,
-    ) = provider.bindToLifecycle(lifecycleOwner, cameraSelector, config)
+    ): Camera {
+        val camera = provider.bindToLifecycle(lifecycleOwner, cameraSelector, config)
+        boundCamera = camera
+        return camera
+    }
 
-    fun unbind(provider: ProcessCameraProvider) {
-        provider.unbind(config)
+    suspend fun setTorchEnabled(enabled: Boolean): Boolean {
+        if (tearingDown && enabled) {
+            return false
+        }
+        val camera = boundCamera ?: return false
+
+        return try {
+            camera.cameraControl.enableTorch(enabled).await()
+            boundCamera === camera
+        } catch (e: kotlin.coroutines.cancellation.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(LOG_TAG, "Unable to change slow-motion torch state", e)
+            false
+        }
+    }
+
+    suspend fun unbind(provider: ProcessCameraProvider) {
+        withContext(NonCancellable) {
+            tearingDown = true
+            try {
+                if (boundCamera != null) {
+                    val disabled = withTimeoutOrNull(TORCH_SHUTDOWN_TIMEOUT_MS) {
+                        setTorchEnabled(false)
+                    }
+                    if (disabled != true) {
+                        Log.w(
+                            LOG_TAG,
+                            "Slow-motion torch shutdown failed or timed out",
+                        )
+                    }
+                }
+            } finally {
+                boundCamera = null
+                provider.unbind(config)
+            }
+        }
     }
 
     fun prepareRecording(
@@ -58,6 +104,7 @@ class SlowMotionSession private constructor(
 
     companion object {
         private val LOG_TAG = SlowMotionSession::class.java.simpleName
+        private const val TORCH_SHUTDOWN_TIMEOUT_MS = 1000L
 
         fun create(
             cameraInfo: CameraInfo,

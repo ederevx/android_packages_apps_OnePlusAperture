@@ -118,6 +118,23 @@
         app:trackColorGradientEnd="#242424"
         app:trackColorGradientStart="#8d9299" />
 
+    <ImageButton
+        android:id="@+id/proOptionsButton"
+        android:layout_width="48dp"
+        android:layout_height="48dp"
+        android:layout_marginTop="12dp"
+        android:background="@drawable/bg_pro_dropdown_ripple"
+        android:contentDescription="@string/pro_options_expand"
+                android:padding="12dp"
+        android:scaleType="center"
+        android:visibility="gone"
+        app:layout_constraintEnd_toEndOf="@id/viewFinder"
+        app:layout_constraintHorizontal_bias="0.5"
+        app:layout_constraintStart_toStartOf="@id/viewFinder"
+        app:layout_constraintTop_toTopOf="@id/viewFinder"
+        app:srcCompat="@drawable/ic_expand_more"
+        app:tint="@android:color/white" />
+
     <HorizontalScrollView
         android:id="@+id/secondaryTopBarLayout"
         android:layout_width="0dp"
@@ -131,9 +148,11 @@
         app:layout_constraintStart_toStartOf="parent">
 
         <LinearLayout
+            android:id="@+id/secondaryTopBarButtons"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:gravity="top|center"
+            android:orientation="horizontal"
             android:paddingVertical="8dp">
 
             <!-- Cannot mess with fixed padding from here because of insets -->
@@ -154,13 +173,6 @@
                 android:drawableTop="@drawable/ic_blur_off"
                 android:text="@string/effect_none" />
 
-            <Button
-                android:id="@+id/manualExposureButton"
-                style="@style/Theme.Aperture.Camera.SecondaryTopBarButton"
-                android:drawableTop="@drawable/ic_manual_exposure"
-                android:text="@string/manual_exposure"
-                android:visibility="gone" />
-
             <!-- Video mode specific settings -->
             <Button
                 android:id="@+id/videoQualityButton"
@@ -173,13 +185,6 @@
                 style="@style/Theme.Aperture.Camera.SecondaryTopBarButton"
                 android:drawableTop="@drawable/ic_video_frame_rate"
                 android:text="@string/video_framerate_auto" />
-
-            <Button
-                android:id="@+id/slowMotionButton"
-                style="@style/Theme.Aperture.Camera.SecondaryTopBarButton"
-                android:contentDescription="@string/slow_motion_button_description"
-                android:drawableTop="@drawable/ic_video_frame_rate"
-                android:text="@string/slow_motion" />
 
             <Button
                 android:id="@+id/videoDynamicRangeButton"
@@ -220,6 +225,73 @@
         </LinearLayout>
 
     </HorizontalScrollView>
+
+    <FrameLayout
+        android:id="@+id/proDropdownContainer"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:clipChildren="true"
+        android:clipToPadding="true"
+        android:visibility="gone"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toBottomOf="@id/proOptionsButton">
+
+        <HorizontalScrollView
+            android:id="@+id/proTopBarLayout"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:background="#99000000"
+            android:fillViewport="true"
+            android:scrollbars="none">
+
+            <LinearLayout
+                android:id="@+id/proTopBarButtons"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:gravity="top|center"
+                android:orientation="horizontal"
+                android:paddingVertical="8dp">
+
+                <Space
+                    android:layout_width="16dp"
+                    android:layout_height="match_parent" />
+
+                <Button
+                    android:id="@+id/manualFocusButton"
+                    style="@style/Theme.Aperture.Camera.SecondaryTopBarButton"
+                    android:drawableTop="@drawable/ic_manual_focus"
+                    android:text="@string/manual_focus_auto"
+                    android:visibility="gone" />
+
+                <Button
+                    android:id="@+id/manualWhiteBalanceButton"
+                    style="@style/Theme.Aperture.Camera.SecondaryTopBarButton"
+                    android:drawableTop="@drawable/ic_manual_white_balance"
+                    android:text="@string/manual_wb_auto"
+                    android:visibility="gone" />
+
+                <Button
+                    android:id="@+id/manualShutterButton"
+                    style="@style/Theme.Aperture.Camera.SecondaryTopBarButton"
+                    android:drawableTop="@drawable/ic_manual_shutter"
+                    android:text="@string/manual_shutter_auto"
+                    android:visibility="gone" />
+
+                <Button
+                    android:id="@+id/manualIsoButton"
+                    style="@style/Theme.Aperture.Camera.SecondaryTopBarButton"
+                    android:drawableTop="@drawable/ic_manual_iso"
+                    android:text="@string/manual_iso_auto"
+                    android:visibility="gone" />
+
+                <Space
+                    android:layout_width="16dp"
+                    android:layout_height="match_parent" />
+
+            </LinearLayout>
+        </HorizontalScrollView>
+    </FrameLayout>
 
     <androidx.constraintlayout.widget.ConstraintLayout
         android:id="@+id/secondaryBottomBarLayout"
@@ -372,16 +444,6 @@
         android:layout_width="0dp"
         android:layout_height="wrap_content"
         app:layout_constraintBottom_toBottomOf="parent"
-        app:layout_constraintEnd_toEndOf="parent"
-        app:layout_constraintStart_toStartOf="parent" />
-
-    <include
-        android:id="@+id/slowMotionControls"
-        layout="@layout/slow_motion_controls"
-        android:layout_width="0dp"
-        android:layout_height="wrap_content"
-        android:visibility="gone"
-        app:layout_constraintBottom_toTopOf="@+id/secondaryBottomBarLayout"
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintStart_toStartOf="parent" />
 

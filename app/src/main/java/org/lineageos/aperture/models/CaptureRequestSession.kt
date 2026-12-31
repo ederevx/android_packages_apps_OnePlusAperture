@@ -5,6 +5,7 @@
 
 package org.lineageos.aperture.models
 
+import android.util.Log
 import kotlin.coroutines.cancellation.CancellationException
 
 class CaptureRequestSession<C : Any, M : Any>(
@@ -176,6 +177,7 @@ class CaptureRequestSession<C : Any, M : Any>(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            Log.w("ApertureDebug", "Camera binding failed", e)
             onBindingFailed(bindingRevision)
             BindingResult.Failure
         }

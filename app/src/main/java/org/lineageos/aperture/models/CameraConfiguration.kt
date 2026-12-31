@@ -77,6 +77,7 @@ sealed interface CameraConfiguration {
      */
     data class Photo(
         override val camera: Camera,
+        override val cameraMode: CameraMode,
         override val extensionMode: Int,
         override val camera2Options: Camera2Options,
         val photoCaptureMode: Int,
@@ -84,7 +85,9 @@ sealed interface CameraConfiguration {
         val enableHighResolution: Boolean,
         val photoOutputFormat: PhotoOutputFormat,
     ) : CameraConfiguration {
-        override val cameraMode = CameraMode.PHOTO
+        init {
+            require(cameraMode.isPhoto)
+        }
     }
 
     /**
@@ -98,6 +101,7 @@ sealed interface CameraConfiguration {
      */
     data class Video(
         override val camera: Camera,
+        override val cameraMode: CameraMode,
         override val camera2Options: Camera2Options,
         val videoQuality: Quality,
         val videoFrameRate: FrameRate?,
@@ -105,7 +109,10 @@ sealed interface CameraConfiguration {
         val videoMirrorMode: VideoMirrorMode,
         val enableVideoStabilization: Boolean,
     ) : CameraConfiguration {
-        override val cameraMode = CameraMode.VIDEO
+        init {
+            require(cameraMode.isVideo)
+        }
+
         override val extensionMode = ExtensionMode.NONE
     }
 

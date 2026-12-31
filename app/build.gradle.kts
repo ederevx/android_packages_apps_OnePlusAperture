@@ -87,6 +87,7 @@ dependencies {
     implementation(libs.kotlinx.coroutines.guava)
     implementation(libs.zxing.core)
     implementation(libs.zxing.cpp.android)
+    testImplementation("junit:junit:4.13.2")
 }
 
 configure<GenerateBpPluginExtension> {
