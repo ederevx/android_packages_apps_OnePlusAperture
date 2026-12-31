@@ -86,6 +86,15 @@
     <string name="camera_configuration_error">Couldn\'t configure camera</string>
     <string name="manual_controls_error">Couldn\'t apply manual controls</string>
     <string name="slow_motion_error">Couldn\'t use slow motion</string>
+    <string name="slow_motion">SLOW MO</string>
+    <string name="slow_motion_record">Record</string>
+    <string name="slow_motion_stop">Stop</string>
+    <string name="slow_motion_return_to_video">Return to video</string>
+    <string name="slow_motion_no_audio">No audio</string>
+    <string name="slow_motion_unavailable">Slow motion is unavailable</string>
+    <string name="slow_motion_profile">%1$s · %2$d fps · ¼×</string>
+    <string name="slow_motion_button_description">Slow motion</string>
+    <string name="slow_motion_duration_initial" translatable="false">00:00:00</string>
 
     <string name="grid_off">GRID OFF</string>
     <string name="grid_on_3">GRID 3x3</string>

@@ -162,7 +162,7 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
     private val videoRecordingIsSlowMotion = MutableStateFlow(false)
     private val isStoppingVideoRecording = MutableStateFlow(false)
 
-    private val isSlowMotionOwned: Boolean
+    val isSlowMotionOwned: Boolean
         get() = _slowMotionEnabled.value || videoRecordingIsSlowMotion.value
 
     val isSlowMotionActive = combine(
@@ -827,8 +827,11 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
     val isVideoQualityButtonEnabled = combine(
         camera,
         cameraState,
-    ) { camera, cameraState ->
-        cameraState == CameraState.IDLE && camera.supportedVideoQualities.size > 1
+        isSlowMotionActive,
+    ) { camera, cameraState, isSlowMotionActive ->
+        !isSlowMotionActive &&
+                cameraState == CameraState.IDLE &&
+                camera.supportedVideoQualities.size > 1
     }
         .flowOn(Dispatchers.IO)
         .stateIn(
@@ -858,8 +861,10 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
     val isVideoFrameRateButtonEnabled = combine(
         cameraConfiguration,
         cameraState,
-    ) { cameraConfiguration, cameraState ->
-        cameraState == CameraState.IDLE && when (cameraConfiguration) {
+        isSlowMotionActive,
+    ) { cameraConfiguration, cameraState, isSlowMotionActive ->
+        !isSlowMotionActive &&
+                cameraState == CameraState.IDLE && when (cameraConfiguration) {
             is CameraConfiguration.Video -> {
                 val videoQualityInfo = cameraConfiguration.camera.supportedVideoQualities[
                     cameraConfiguration.videoQuality
@@ -899,8 +904,10 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
     val isVideoDynamicRangeButtonEnabled = combine(
         cameraConfiguration,
         cameraState,
-    ) { cameraConfiguration, cameraState ->
-        cameraState == CameraState.IDLE && when (cameraConfiguration) {
+        isSlowMotionActive,
+    ) { cameraConfiguration, cameraState, isSlowMotionActive ->
+        !isSlowMotionActive &&
+                cameraState == CameraState.IDLE && when (cameraConfiguration) {
             is CameraConfiguration.Video -> {
                 val videoQualityInfo = cameraConfiguration.camera.supportedVideoQualities[
                     cameraConfiguration.videoQuality
@@ -1851,6 +1858,9 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
      * Toggle the timer mode.
      */
     fun toggleTimerMode() {
+        if (isSlowMotionOwned) {
+            return
+        }
         timerMode.value.next()?.let {
             preferencesRepository.timerMode.value = it
         }
@@ -2476,7 +2486,7 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
     private inline fun <reified T : CameraConfiguration> updateConfiguration(
         block: (T) -> CameraConfiguration,
     ): Boolean {
-        if (!canRestartCamera()) {
+        if (isSlowMotionOwned || !canRestartCamera()) {
             return false
         }
 
