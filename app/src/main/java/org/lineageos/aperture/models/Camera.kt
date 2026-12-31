@@ -325,6 +325,7 @@ class Camera private constructor(
                 ?.toSet()
                 .orEmpty()
             val videoCapabilities = Recorder.getHighSpeedVideoCapabilities(cameraInfo)
+                ?: return emptyList()
             val supportedQualities = videoCapabilities.getSupportedQualities(
                 DynamicRange.SDR
             ).toSet()
