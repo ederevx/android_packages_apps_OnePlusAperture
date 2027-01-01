@@ -164,29 +164,19 @@ class Camera private constructor(
             )
         }
 
-    val supportedVideoStabilizationModes = buildList {
-        add(VideoStabilizationMode.OFF)
+    val hasVideoStabilizationRequestKey =
+        CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE in availableCaptureRequestKeys
 
-        val availableVideoStabilizationModes = camera2CameraInfo.getCameraCharacteristic(
+    val supportedVideoStabilizationModes = VideoStabilizationPolicy.supportedModes(
+        hasRequestKey = hasVideoStabilizationRequestKey,
+        advertisedModes = camera2CameraInfo.getCameraCharacteristic(
             CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES
-        ) ?: IntArray(0)
+        ),
+        supportsPreviewApi = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU,
+    )
 
-        if (
-            availableVideoStabilizationModes.contains(
-                CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON
-            )
-        ) {
-            add(VideoStabilizationMode.ON)
-        }
-        if (
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            availableVideoStabilizationModes.contains(
-                CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION
-            )
-        ) {
-            add(VideoStabilizationMode.ON_PREVIEW)
-        }
-    }
+    val supportsVideoStabilization =
+        VideoStabilizationPolicy.supports(supportedVideoStabilizationModes)
 
     val supportsZsl = cameraInfo.isZslSupported
 

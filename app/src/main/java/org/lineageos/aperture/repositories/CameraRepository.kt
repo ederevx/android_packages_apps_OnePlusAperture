@@ -7,6 +7,7 @@ package org.lineageos.aperture.repositories
 
 import android.Manifest
 import android.content.Context
+import android.content.pm.ApplicationInfo
 import android.hardware.camera2.CameraAccessException
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
@@ -147,12 +148,27 @@ class CameraRepository(
     private fun CameraInfo.toCamera(): Camera {
         val cameraId = Camera2CameraInfo.from(this).cameraId
 
-        return Camera.fromCameraX(
+        val camera = Camera.fromCameraX(
             this,
             extensionsManager,
             overlaysRepository,
             availableRequestKeys(cameraId),
         )
+        if (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0 &&
+            Log.isLoggable(LOG_TAG, Log.DEBUG)
+        ) {
+            Log.d(
+                LOG_TAG,
+                "Camera $cameraId: extensions=${camera.supportedExtensionModes} " +
+                    "photoFormats=${camera.supportedPhotoOutputFormats} " +
+                    "stabilization=${camera.supportedVideoStabilizationModes} " +
+                    "hasStabilizationKey=${camera.hasVideoStabilizationRequestKey} " +
+                    "videoQualities=${camera.supportedVideoQualities.mapValues {
+                        it.value.supportedDynamicRanges
+                    }}",
+            )
+        }
+        return camera
     }
 
     private fun availableRequestKeys(

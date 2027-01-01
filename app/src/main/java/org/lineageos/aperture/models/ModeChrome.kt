@@ -6,14 +6,13 @@
 package org.lineageos.aperture.models
 
 /**
- * Camera mode owned controls that pop in or out on a mode switch.
+ * Camera mode owned controls configured by the activity on a mode switch.
  *
  * Controls that animate themselves (the options palette, the shutter morph and the mode
- * selector) are deliberately not part of this set. The Pro drop down keeps its own expand and
- * collapse animation while open, but the chrome it is made of is faded with the mode switch.
+ * selector) are deliberately not part of this set.
  *
  * @param inOptionsPalette Whether the control only ever shows up inside the options palette,
- *   which a mode switch closes anyway, and therefore never makes a switch visible on its own
+ *   which a mode switch closes anyway
  */
 enum class ModeChrome(val inOptionsPalette: Boolean) {
     PRO_BUTTON(false),
@@ -23,9 +22,11 @@ enum class ModeChrome(val inOptionsPalette: Boolean) {
     PRO_TOOLBAR(false),
     ASPECT_RATIO_BUTTON(true),
     EFFECT_BUTTON(true),
+    PHOTO_ULTRA_HDR_BUTTON(true),
     VIDEO_QUALITY_BUTTON(true),
     VIDEO_FRAME_RATE_BUTTON(true),
     VIDEO_DYNAMIC_RANGE_BUTTON(true),
+    VIDEO_STABILIZATION_BUTTON(true),
     MIC_BUTTON(true),
     TIMER_BUTTON(true),
     GRID_BUTTON(true),
@@ -35,8 +36,7 @@ enum class ModeChrome(val inOptionsPalette: Boolean) {
     companion object {
         /**
          * Chrome the [mode] shows, ignoring device capabilities: capability gated chrome is
-         * reported visible so a switch that toggles its mode condition still fades. Fading a
-         * view that the device keeps hidden is a no-op.
+         * still reported visible here and hidden by its dedicated capability gate.
          */
         fun visibleIn(mode: CameraMode): Set<ModeChrome> {
             val spec = toolbarSpec(mode)
@@ -47,11 +47,17 @@ enum class ModeChrome(val inOptionsPalette: Boolean) {
                 if (spec.showFlipCamera) add(FLIP_CAMERA_BUTTON)
                 if (spec.showProOptions) add(PRO_TOOLBAR)
                 if (spec.showAspectRatio) add(ASPECT_RATIO_BUTTON)
-                if (mode == CameraMode.PHOTO) add(EFFECT_BUTTON)
+                if (mode == CameraMode.PHOTO) {
+                    add(EFFECT_BUTTON)
+                    add(PHOTO_ULTRA_HDR_BUTTON)
+                }
                 if (spec.showVideoControls) {
                     add(VIDEO_QUALITY_BUTTON)
                     add(VIDEO_FRAME_RATE_BUTTON)
                     add(VIDEO_DYNAMIC_RANGE_BUTTON)
+                    if (mode == CameraMode.VIDEO) {
+                        add(VIDEO_STABILIZATION_BUTTON)
+                    }
                     add(MIC_BUTTON)
                 }
                 if (spec.showTimer) add(TIMER_BUTTON)
@@ -60,19 +66,5 @@ enum class ModeChrome(val inOptionsPalette: Boolean) {
             }
         }
 
-        /** Chrome whose visibility differs between [from] and [to]. */
-        fun changed(from: CameraMode, to: CameraMode): Set<ModeChrome> {
-            val fromChrome = visibleIn(from)
-            val toChrome = visibleIn(to)
-            return (fromChrome - toChrome) + (toChrome - fromChrome)
-        }
-
-        /**
-         * Whether [from] -> [to] visibly changes on screen chrome, i.e. whether the switch needs
-         * a fade. Switches that only reshuffle options palette controls are applied straight
-         * away.
-         */
-        fun hasVisibleChange(from: CameraMode, to: CameraMode): Boolean =
-            changed(from, to).any { !it.inOptionsPalette }
     }
 }

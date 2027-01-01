@@ -7,7 +7,6 @@ package org.lineageos.aperture
 
 import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
-import android.animation.TimeInterpolator
 import android.animation.ValueAnimator
 import android.app.KeyguardManager
 import android.content.ClipData
@@ -37,7 +36,6 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityNodeInfo
-import android.view.animation.AccelerateInterpolator
 import android.view.animation.DecelerateInterpolator
 import android.widget.ArrayAdapter
 import android.widget.Button
@@ -145,21 +143,20 @@ import org.lineageos.aperture.models.HardwareKey
 import org.lineageos.aperture.models.ManualControlPresets
 import org.lineageos.aperture.models.ManualControls
 import org.lineageos.aperture.models.ModeChrome
-import org.lineageos.aperture.models.ModeFade
-import org.lineageos.aperture.models.ModeFadeSequencer
-import org.lineageos.aperture.models.PreparedModeCatalog
 import org.lineageos.aperture.models.MediaType
 import org.lineageos.aperture.models.Permission
 import org.lineageos.aperture.models.PermissionState
+import org.lineageos.aperture.models.PhotoCapabilityPolicy
 import org.lineageos.aperture.models.PhotoOutputFormat
 import org.lineageos.aperture.models.PreviewAspectRatio
 import org.lineageos.aperture.models.ProDropdownGeometry
+import org.lineageos.aperture.models.ProToolbarReveal
 import org.lineageos.aperture.models.Rotation
 import org.lineageos.aperture.models.ThermalStatus
 import org.lineageos.aperture.models.TimerMode
 import org.lineageos.aperture.models.VideoDynamicRange
 import org.lineageos.aperture.models.VideoMirrorMode
-import org.lineageos.aperture.models.VideoStabilizationMode
+import org.lineageos.aperture.models.VideoStabilizationPolicy
 import org.lineageos.aperture.models.WhiteBalance
 import org.lineageos.aperture.ui.dialogs.LocationPermissionsDialog
 import org.lineageos.aperture.ui.dialogs.QrBottomSheetDialog
@@ -221,10 +218,8 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
             ManualControlPresets.Parameter.FOCUS to findViewById<Button>(R.id.manualFocusButton),
         )
     }
-    private val modeToolbarSpecs by lazy {
-        PreparedModeCatalog.snapshot(CameraMode.entries)
-    }
     private val micButton by lazy { findViewById<Button>(R.id.micButton) }
+    private val photoUltraHdrButton by lazy { findViewById<Button>(R.id.photoUltraHdrButton) }
     private val previewBlurView by lazy { findViewById<PreviewBlurView>(R.id.previewBlurView) }
     private val proButton by lazy { findViewById<ImageButton>(R.id.proButton) }
     private val proChevron by lazy { findViewById<ImageView>(R.id.proChevron) }
@@ -244,6 +239,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
     private val videoQualityButton by lazy { findViewById<Button>(R.id.videoQualityButton) }
     private val videoRecordingStateButton by lazy { findViewById<ImageButton>(R.id.videoRecordingStateButton) }
     private val videoDynamicRangeButton by lazy { findViewById<Button>(R.id.videoDynamicRangeButton) }
+    private val videoStabilizationButton by lazy { findViewById<Button>(R.id.videoStabilizationButton) }
     private val viewFinder by lazy { findViewById<PreviewView>(R.id.viewFinder) }
     private val viewFinderFocus by lazy { findViewById<ImageView>(R.id.viewFinderFocus) }
     private val zoomLevel by lazy { findViewById<HorizontalSlider>(R.id.zoomLevel) }
@@ -261,40 +257,13 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
     /**
      * Camera mode the mode owned UI currently displays.
      *
-     * Mode driven toolbars follow this instead of [CameraViewModel.cameraMode] so the incoming
-     * mode content lands while the mode chrome is fully transparent.
+     * Mode driven toolbars follow the selected mode immediately instead of waiting for the
+     * camera to publish the applied configuration.
      */
     private val displayedCameraMode by lazy {
         MutableStateFlow(viewModel.cameraMode.value)
     }
 
-    /**
-     * Camera mode owned controls that pop in or out on a mode switch.
-     */
-    private val modeChromeViews by lazy {
-        mapOf(
-            ModeChrome.PRO_BUTTON to proButton,
-            ModeChrome.GOOGLE_LENS_BUTTON to googleLensButton,
-            ModeChrome.LENS_SELECTOR to lensSelectorLayout,
-            ModeChrome.FLIP_CAMERA_BUTTON to flipCameraButton,
-            ModeChrome.ASPECT_RATIO_BUTTON to aspectRatioButton,
-            ModeChrome.EFFECT_BUTTON to effectButton,
-            ModeChrome.VIDEO_QUALITY_BUTTON to videoQualityButton,
-            ModeChrome.VIDEO_FRAME_RATE_BUTTON to videoFrameRateButton,
-            ModeChrome.VIDEO_DYNAMIC_RANGE_BUTTON to videoDynamicRangeButton,
-            ModeChrome.MIC_BUTTON to micButton,
-            ModeChrome.TIMER_BUTTON to timerButton,
-            ModeChrome.GRID_BUTTON to gridButton,
-            ModeChrome.SETTINGS_BUTTON to settingsButton,
-        )
-    }
-
-    private val modeFadeSequencer = ModeFadeSequencer()
-    private var modeChromeAnimator: ValueAnimator? = null
-    private var pendingModeChrome: (() -> Unit)? = null
-    private var modeChromeTargets: List<View> = emptyList()
-    private var modeChromeAlpha = 1f
-    private var appliedCameraMode: CameraMode? = null
     private var pendingChromeMode: CameraMode? = null
     private var previewBlurAnimator: ValueAnimator? = null
 
@@ -314,6 +283,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
     }
 
     private var openOptionsToolbar: OptionsToolbar? = null
+    private val proToolbarReveal = ProToolbarReveal()
     private var proDropdownProgress = 0f
     private var proDropdownAnimator: ValueAnimator? = null
     private var proDropdownRequestGeneration = 0
@@ -664,8 +634,14 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         videoDynamicRangeButton.setOnClickListener {
             if (!viewModel.isSlowMotionOwned) viewModel.cycleVideoDynamicRange()
         }
+        videoStabilizationButton.setOnClickListener {
+            viewModel.toggleVideoStabilization()
+        }
         effectButton.setOnClickListener {
             if (!viewModel.isSlowMotionOwned) viewModel.cycleExtensionMode()
+        }
+        photoUltraHdrButton.setOnClickListener {
+            viewModel.togglePhotoUltraHdr()
         }
         gridButton.setOnClickListener {
             if (!viewModel.isSlowMotionOwned ||
@@ -752,11 +728,15 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                     // Reveal the freshly bound preview
                     hidePreviewBlur()
 
+                    // The Pro toolbar stays closed until its viewfinder is loaded
+                    proToolbarReveal.onPreviewReady()
+                    revealProToolbarIfReady()
+
                     // Show grid in step with the preview reveal
                     gridView.animate().cancel()
                     gridView.animate()
                         .alpha(1f)
-                        .setDuration(ModeFade.FADE_IN_DURATION_MS)
+                        .setDuration(PREVIEW_REVEAL_DURATION_MS)
                         .start()
                     gridView.previewView = viewFinder
 
@@ -950,8 +930,8 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
     }
 
     override fun onStop() {
-        cancelModeChromeFade()
         pendingChromeMode = null
+        proToolbarReveal.reset()
         setOpenOptionsToolbar(null, animate = false)
         if (viewModel.isSlowMotionOwned) {
             viewModel.interruptSlowMotion()
@@ -1084,6 +1064,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                     ?: return@collectLatest
 
                 try {
+                    proToolbarReveal.onBindingAttemptStarted()
                     if (configuration.cameraMode == CameraMode.SLOW_MOTION) {
                         bindSlowMotionSession(configuration, bindingRevision)
                         return@collectLatest
@@ -1092,6 +1073,10 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                     viewModel.cameraState.first { it == CameraState.IDLE }
                     val binding = viewModel.runCameraBinding(bindingRevision) {
                         bindCameraUseCases(configuration)
+                        proToolbarReveal.onBindingStarted(
+                            bindingRevision,
+                            configuration.cameraMode,
+                        )
                         viewModel.cameraController.initializationFuture.await()
                         viewModel.cameraController.camera2CameraControl
                     }
@@ -1175,13 +1160,14 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                     }
                 } finally {
                     viewModel.endCameraBinding(bindingRevision)
+                    proToolbarReveal.onBindingInvalidated(bindingRevision)
                 }
             }
         }
 
         launch {
             viewModel.cameraMode.collectLatest { cameraMode ->
-                // Update camera mode selector: it stays visible and interactive during the fade
+                // Update camera mode selector
                 cameraModeSelectorLayout.isVisible = true
                 cameraModeSelectorLayout.setCurrentCameraMode(cameraMode)
 
@@ -1190,6 +1176,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                     cameraMode -> pendingChromeMode = null
                     else -> Unit
                 }
+                revealProToolbarIfReady()
             }
         }
 
@@ -1705,31 +1692,81 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         }
 
         launch {
-            viewModel.photoEffect.collectLatest { photoEffect ->
+            combine(
+                viewModel.photoEffect,
+                viewModel.photoExtensionModes,
+            ) { photoEffect, supportedModes ->
+                photoEffect to supportedModes
+            }.collectLatest { (photoEffect, supportedModes) ->
+                val hdrOnly = PhotoCapabilityPolicy.isHdrOnlyEffectSet(supportedModes)
                 // Update secondary bar buttons
                 effectButton.setCompoundDrawablesWithIntrinsicBounds(
                     0,
-                    when (photoEffect) {
-                        ExtensionMode.NONE -> R.drawable.ic_blur_off
-                        ExtensionMode.BOKEH -> R.drawable.ic_effect_bokeh
-                        ExtensionMode.HDR -> R.drawable.ic_hdr_on
-                        ExtensionMode.NIGHT -> R.drawable.ic_clear_night
-                        ExtensionMode.FACE_RETOUCH -> R.drawable.ic_face_retouching_natural
-                        ExtensionMode.AUTO -> R.drawable.ic_hdr_auto
-                        else -> R.drawable.ic_blur_off
+                    when {
+                        hdrOnly && photoEffect == ExtensionMode.NONE ->
+                            R.drawable.ic_hdr_off
+
+                        else -> when (photoEffect) {
+                            ExtensionMode.NONE -> R.drawable.ic_blur_off
+                            ExtensionMode.BOKEH -> R.drawable.ic_effect_bokeh
+                            ExtensionMode.HDR -> R.drawable.ic_hdr_on
+                            ExtensionMode.NIGHT -> R.drawable.ic_clear_night
+                            ExtensionMode.FACE_RETOUCH -> R.drawable.ic_face_retouching_natural
+                            ExtensionMode.AUTO -> R.drawable.ic_hdr_auto
+                            else -> R.drawable.ic_blur_off
+                        }
                     },
                     0,
                     0
                 )
                 effectButton.setText(
-                    when (photoEffect) {
-                        ExtensionMode.NONE -> R.string.effect_none
-                        ExtensionMode.BOKEH -> R.string.effect_bokeh
-                        ExtensionMode.HDR -> R.string.effect_hdr
-                        ExtensionMode.NIGHT -> R.string.effect_night
-                        ExtensionMode.FACE_RETOUCH -> R.string.effect_face_retouch
-                        ExtensionMode.AUTO -> R.string.effect_auto
-                        else -> R.string.effect_none
+                    when {
+                        hdrOnly -> if (photoEffect == ExtensionMode.HDR) {
+                            R.string.effect_hdr_on
+                        } else {
+                            R.string.effect_hdr_off
+                        }
+
+                        else -> when (photoEffect) {
+                            ExtensionMode.NONE -> R.string.effect_none
+                            ExtensionMode.BOKEH -> R.string.effect_bokeh
+                            ExtensionMode.HDR -> R.string.effect_hdr
+                            ExtensionMode.NIGHT -> R.string.effect_night
+                            ExtensionMode.FACE_RETOUCH -> R.string.effect_face_retouch
+                            ExtensionMode.AUTO -> R.string.effect_auto
+                            else -> R.string.effect_none
+                        }
+                    }
+                )
+            }
+        }
+
+        launch {
+            combine(
+                viewModel.photoUltraHdrUiState,
+                displayedCameraMode,
+            ) { state, mode -> state to mode }.collectLatest { (state, mode) ->
+                val visible = mode == CameraMode.PHOTO && state.visible
+                photoUltraHdrButton.isVisible = visible
+                photoUltraHdrButton.isEnabled = visible && state.enabled
+                if (!visible) {
+                    return@collectLatest
+                }
+
+                photoUltraHdrButton.setCompoundDrawablesWithIntrinsicBounds(
+                    0,
+                    if (state.selected) R.drawable.ic_hdr_on else R.drawable.ic_hdr_off,
+                    0,
+                    0,
+                )
+                photoUltraHdrButton.setText(
+                    if (state.selected) R.string.photo_ultra_hdr_on else R.string.photo_ultra_hdr_off
+                )
+                photoUltraHdrButton.contentDescription = getString(
+                    if (state.selected) {
+                        R.string.photo_ultra_hdr_on_description
+                    } else {
+                        R.string.photo_ultra_hdr_off_description
                     }
                 )
             }
@@ -1781,9 +1818,8 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                         exposureLevel.isVisible = false
                         handler.removeMessages(MSG_HIDE_EXPOSURE_SLIDER)
                     }
-                    // Hold the manual row to the mode the chrome presents: the outgoing row
-                    // has to fade out with the chrome instead of emptying while it is still
-                    // opaque, and the incoming row must not land before the fade midpoint.
+                    // Hold the manual row to the mode the chrome presents so the incoming
+                    // row does not land before the outgoing mode is replaced.
                     if (snapshot.cameraMode != displayedMode) {
                         return@collectLatest
                     }
@@ -1868,6 +1904,45 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         launch {
             viewModel.isVideoDynamicRangeButtonEnabled.collectLatest { isVideoDynamicRangeButtonEnabled ->
                 videoDynamicRangeButton.isEnabled = isVideoDynamicRangeButtonEnabled
+            }
+        }
+
+        launch {
+            combine(
+                viewModel.videoStabilizationUiState,
+                displayedCameraMode,
+            ) { state, mode -> state to mode }.collectLatest { (state, mode) ->
+                val visible = mode == CameraMode.VIDEO && state.visible
+                videoStabilizationButton.isVisible = visible
+                videoStabilizationButton.isEnabled = visible && state.enabled
+                if (!visible) {
+                    return@collectLatest
+                }
+
+                videoStabilizationButton.setCompoundDrawablesWithIntrinsicBounds(
+                    0,
+                    if (state.requested) {
+                        R.drawable.ic_video_stabilization_on
+                    } else {
+                        R.drawable.ic_video_stabilization_off
+                    },
+                    0,
+                    0,
+                )
+                videoStabilizationButton.setText(
+                    if (state.requested) {
+                        R.string.video_stabilization_on
+                    } else {
+                        R.string.video_stabilization_off
+                    }
+                )
+                videoStabilizationButton.contentDescription = getString(
+                    if (state.requested) {
+                        R.string.video_stabilization_on_description
+                    } else {
+                        R.string.video_stabilization_off_description
+                    }
+                )
             }
         }
 
@@ -1963,7 +2038,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                 viewModel.canFlipCamera,
                 displayedCameraMode,
             ) { canFlipCamera, cameraMode ->
-                canFlipCamera && modeToolbarSpecs.getValue(cameraMode).showFlipCamera
+                canFlipCamera && ModeChrome.FLIP_CAMERA_BUTTON in ModeChrome.visibleIn(cameraMode)
             }.collectLatest { showFlipCamera ->
                 flipCameraButton.isVisible = showFlipCamera
             }
@@ -2042,7 +2117,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         }
 
         val animator = ValueAnimator.ofFloat(startAlpha, 0f).apply {
-            duration = (ModeFade.FADE_IN_DURATION_MS * startAlpha)
+            duration = (PREVIEW_REVEAL_DURATION_MS * startAlpha)
                 .roundToLong()
                 .coerceAtLeast(1L)
             interpolator = DecelerateInterpolator()
@@ -2072,20 +2147,6 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
     }
 
     /**
-     * Views the mode chrome fade drives for [chrome]. The Pro toolbar is a single piece of
-     * chrome made of several views.
-     */
-    private fun modeChromeFadeTargets(chrome: ModeChrome): List<View> = when (chrome) {
-        ModeChrome.PRO_TOOLBAR -> listOf(
-            proDropdownBackground,
-            proDropdownContainer,
-            proOptionsButton,
-        )
-
-        else -> listOfNotNull(modeChromeViews[chrome])
-    }
-
-    /**
      * Present the mode the user selected straight away, on the UI timeline, without waiting for
      * the camera to publish the new configuration or for the viewfinder to rebind.
      */
@@ -2107,151 +2168,23 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
     }
 
     /**
-     * Apply the UI owned by [cameraMode], fading the controls that visibly change on the
-     * switch. Switches that only reshuffle options palette controls are applied straight away.
+     * Apply the UI owned by [cameraMode] straight away.
      */
     private fun applyCameraModeChrome(cameraMode: CameraMode) {
-        val previousMode = appliedCameraMode
-        appliedCameraMode = cameraMode
-
-        val apply = {
-            // Hide secondary top bar and configure its mode-specific buttons
+        // Hide secondary top bar and configure its mode-specific buttons
+        if (proToolbarReveal.shouldConfigure(cameraMode)) {
             configureOptionsToolbar(cameraMode)
-
-            // Update secondary bottom bar buttons
-            googleLensButton.isVisible = cameraMode == CameraMode.QR && isGoogleLensAvailable
-
-            // Update primary bar buttons
-            shutterButton.isInvisible = cameraMode == CameraMode.QR
-
-            // Hand the incoming mode to the mode driven toolbars
-            displayedCameraMode.value = cameraMode
         }
 
-        val fromMode = previousMode?.takeIf { it != cameraMode }
-        if (fromMode == null ||
-            !ModeChrome.hasVisibleChange(fromMode, cameraMode) ||
-            !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
-        ) {
-            snapModeChrome(apply)
-            return
-        }
+        // Update secondary bottom bar buttons
+        googleLensButton.isVisible = cameraMode == CameraMode.QR && isGoogleLensAvailable
 
-        startModeChromeFade(
-            ModeChrome.changed(fromMode, cameraMode).flatMap(::modeChromeFadeTargets),
-            apply,
-        )
-    }
+        // Update primary bar buttons
+        shutterButton.isInvisible = cameraMode == CameraMode.QR
 
-    private fun startModeChromeFade(
-        targets: List<View>,
-        apply: () -> Unit,
-    ) {
-        pendingModeChrome = apply
-        if (!modeFadeSequencer.requestFadeOut()) {
-            // A fade out is already running: keep its targets and only replace the content
-            setModeChromeTargets((modeChromeTargets + targets).distinct())
-            return
-        }
-
-        setModeChromeTargets(targets)
-        animateModeChrome(
-            target = 0f,
-            durationMs = ModeFade.FADE_OUT_DURATION_MS,
-            interpolator = AccelerateInterpolator(),
-            onEnd = ::onModeChromeFadedOut,
-        )
-    }
-
-    private fun onModeChromeFadedOut() {
-        if (!modeFadeSequencer.onFadedOut()) {
-            return
-        }
-
-        val apply = pendingModeChrome
-        pendingModeChrome = null
-        apply?.invoke()
-
-        animateModeChrome(
-            target = 1f,
-            durationMs = ModeFade.FADE_IN_DURATION_MS,
-            interpolator = DecelerateInterpolator(),
-            onEnd = ::onModeChromeFadedIn,
-        )
-    }
-
-    private fun onModeChromeFadedIn() {
-        modeFadeSequencer.onFadedIn()
-        setModeChromeAlpha(1f)
-    }
-
-    private fun snapModeChrome(apply: () -> Unit) {
-        cancelModeChromeFade()
-        apply()
-    }
-
-    private fun cancelModeChromeFade() {
-        modeChromeAnimator?.let {
-            modeChromeAnimator = null
-            it.cancel()
-        }
-        pendingModeChrome = null
-        modeFadeSequencer.abort()
-        setModeChromeAlpha(1f)
-        modeChromeTargets = emptyList()
-    }
-
-    /**
-     * Replace the views taking part in the running transition. Views entering the set pick up
-     * the current animation alpha, views leaving it are restored so none is left translucent.
-     */
-    private fun setModeChromeTargets(targets: List<View>) {
-        modeChromeTargets.filter { it !in targets }.forEach { it.alpha = 1f }
-        modeChromeTargets = targets
-        setModeChromeAlpha(modeChromeAlpha)
-    }
-
-    private fun animateModeChrome(
-        target: Float,
-        durationMs: Long,
-        interpolator: TimeInterpolator,
-        onEnd: () -> Unit,
-    ) {
-        modeChromeAnimator?.let {
-            modeChromeAnimator = null
-            it.cancel()
-        }
-
-        val start = modeChromeAlpha
-        if (start == target) {
-            setModeChromeAlpha(target)
-            onEnd()
-            return
-        }
-
-        val animator = ValueAnimator.ofFloat(start, target).apply {
-            duration = durationMs
-            this.interpolator = interpolator
-            addUpdateListener { setModeChromeAlpha(it.animatedValue as Float) }
-            addListener(object : AnimatorListenerAdapter() {
-                override fun onAnimationEnd(animation: Animator) {
-                    if (modeChromeAnimator !== animation) {
-                        return
-                    }
-                    modeChromeAnimator = null
-                    setModeChromeAlpha(target)
-                    onEnd()
-                }
-            })
-        }
-
-        modeChromeAnimator = animator
-        animator.start()
-    }
-
-    private fun setModeChromeAlpha(alpha: Float) {
-        modeChromeAlpha = alpha
-        modeChromeTargets.forEach { it.alpha = alpha }
+        // Hand the incoming mode to the mode driven toolbars
+        displayedCameraMode.value = cameraMode
+        revealProToolbarIfReady()
     }
 
     private fun startShutterAnimation(shutterAnimation: ShutterAnimation) {
@@ -2661,11 +2594,12 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         return CaptureRequestOptions.Builder()
             .setFrameRate(video?.videoFrameRate)
             .setVideoStabilizationMode(
-                if (video?.enableVideoStabilization == true) {
-                    VideoStabilizationMode.getMode(video.camera)
-                        ?: VideoStabilizationMode.OFF
-                } else {
-                    VideoStabilizationMode.OFF
+                video?.let {
+                    VideoStabilizationPolicy.resolve(
+                        ordinaryVideo = it.cameraMode == CameraMode.VIDEO,
+                        enabled = it.enableVideoStabilization,
+                        supportedModes = it.camera.supportedVideoStabilizationModes,
+                    )
                 }
             )
             .setEdgeMode(options.edgeMode)
@@ -2919,23 +2853,32 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         secondaryTopBarLayout.clearAnimation()
         secondaryTopBarLayout.isVisible = false
 
-        val spec = modeToolbarSpecs.getValue(mode)
-        val pro = spec.showProOptions
+        val chrome = ModeChrome.visibleIn(mode)
+        val pro = ModeChrome.PRO_TOOLBAR in chrome
+        proToolbarReveal.onModeConfigured(mode)
 
-        proButton.isVisible = spec.showPhotoOptions
+        proButton.isVisible = ModeChrome.PRO_BUTTON in chrome
         proOptionsButton.isVisible = pro
-        lensSelectorLayout.isVisible = spec.showLensSelector
+        lensSelectorLayout.isVisible = ModeChrome.LENS_SELECTOR in chrome
 
         proDropdownContainer.visibility = if (pro) View.INVISIBLE else View.GONE
         proDropdownBackground.visibility = if (pro) View.INVISIBLE else View.GONE
 
-        aspectRatioButton.isVisible = spec.showAspectRatio
-        videoDynamicRangeButton.isVisible = spec.showVideoControls
-        micButton.isVisible = spec.showVideoControls
+        aspectRatioButton.isVisible = ModeChrome.ASPECT_RATIO_BUTTON in chrome
+        videoDynamicRangeButton.isVisible =
+            ModeChrome.VIDEO_DYNAMIC_RANGE_BUTTON in chrome
+        micButton.isVisible = ModeChrome.MIC_BUTTON in chrome
 
-        timerButton.isVisible = spec.showTimer
-        gridButton.isVisible = spec.showGrid
-        settingsButton.isVisible = spec.showSettings
+        if (ModeChrome.PHOTO_ULTRA_HDR_BUTTON !in chrome) {
+            photoUltraHdrButton.isVisible = false
+        }
+        if (ModeChrome.VIDEO_STABILIZATION_BUTTON !in chrome) {
+            videoStabilizationButton.isVisible = false
+        }
+
+        timerButton.isVisible = ModeChrome.TIMER_BUTTON in chrome
+        gridButton.isVisible = ModeChrome.GRID_BUTTON in chrome
+        settingsButton.isVisible = ModeChrome.SETTINGS_BUTTON in chrome
 
         if (!pro) {
             manualButtons.values.forEach {
@@ -2946,14 +2889,30 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         renderProDropdown(0f)
         updateProDropdownPlacement()
         if (pro) {
-            setOpenOptionsToolbar(OptionsToolbar.PRO, animate = false)
+            openOptionsToolbar = OptionsToolbar.PRO
+            optionsToolbarBackCallback.isEnabled = true
+            setProDropdownExpanded(false, animate = false)
+            revealProToolbarIfReady()
+        }
+    }
+
+    private fun revealProToolbarIfReady() {
+        if (openOptionsToolbar != OptionsToolbar.PRO ||
+            displayedCameraMode.value != CameraMode.PRO ||
+            viewModel.cameraMode.value != CameraMode.PRO
+        ) {
+            return
+        }
+        if (proToolbarReveal.consumeReveal()) {
+            setProDropdownExpanded(true, animate = true)
         }
     }
 
     private fun toggleOptionsToolbar(toolbar: OptionsToolbar) {
         val mode = viewModel.cameraMode.value
         if (mode == CameraMode.QR ||
-            (toolbar == OptionsToolbar.PRO && mode != CameraMode.PRO) ||
+            (toolbar == OptionsToolbar.PRO &&
+                (mode != CameraMode.PRO || proToolbarReveal.isAwaitingPreview)) ||
             (viewModel.isSlowMotionOwned && mode != CameraMode.SLOW_MOTION) ||
             (mode == CameraMode.SLOW_MOTION &&
                 viewModel.cameraState.value != CameraState.IDLE)
@@ -2972,6 +2931,9 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
     ) {
         openOptionsToolbar = toolbar
         optionsToolbarBackCallback.isEnabled = toolbar != null
+        if (toolbar != OptionsToolbar.PRO) {
+            proToolbarReveal.onToolbarCancelled()
+        }
 
         when (toolbar) {
             OptionsToolbar.PHOTO -> {
@@ -3685,6 +3647,8 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         private const val SINGLE_CAPTURE_INLINE_MAX_SIDE_LEN_PIXELS = 256
 
         private const val NANOSECONDS_PER_SECOND = 1_000_000_000L
+
+        private const val PREVIEW_REVEAL_DURATION_MS = 200L
 
         private val EXPOSURE_LEVEL_FORMATTER = DecimalFormat("+#;-#")
     }

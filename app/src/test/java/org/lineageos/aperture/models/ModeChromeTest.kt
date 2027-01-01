@@ -12,33 +12,69 @@ import org.junit.Test
 
 class ModeChromeTest {
     @Test
-    fun photoToVideoOnlyTogglesPaletteControls() {
+    fun photoShowsPaletteControls() {
         assertEquals(
             setOf(
+                ModeChrome.PRO_BUTTON,
+                ModeChrome.LENS_SELECTOR,
+                ModeChrome.FLIP_CAMERA_BUTTON,
                 ModeChrome.ASPECT_RATIO_BUTTON,
                 ModeChrome.EFFECT_BUTTON,
+                ModeChrome.PHOTO_ULTRA_HDR_BUTTON,
+                ModeChrome.TIMER_BUTTON,
+                ModeChrome.GRID_BUTTON,
+                ModeChrome.SETTINGS_BUTTON,
+            ),
+            ModeChrome.visibleIn(CameraMode.PHOTO),
+        )
+    }
+
+    @Test
+    fun videoShowsVideoControlsWithoutPhotoOptions() {
+        assertEquals(
+            setOf(
+                ModeChrome.PRO_BUTTON,
+                ModeChrome.LENS_SELECTOR,
+                ModeChrome.FLIP_CAMERA_BUTTON,
                 ModeChrome.VIDEO_QUALITY_BUTTON,
                 ModeChrome.VIDEO_FRAME_RATE_BUTTON,
                 ModeChrome.VIDEO_DYNAMIC_RANGE_BUTTON,
+                ModeChrome.VIDEO_STABILIZATION_BUTTON,
                 ModeChrome.MIC_BUTTON,
+                ModeChrome.TIMER_BUTTON,
+                ModeChrome.GRID_BUTTON,
+                ModeChrome.SETTINGS_BUTTON,
             ),
-            ModeChrome.changed(CameraMode.PHOTO, CameraMode.VIDEO),
+            ModeChrome.visibleIn(CameraMode.VIDEO),
         )
     }
 
     @Test
-    fun videoToSlowMotionOnlyHidesLensSelectorAndFlip() {
-        assertEquals(
-            setOf(ModeChrome.LENS_SELECTOR, ModeChrome.FLIP_CAMERA_BUTTON),
-            ModeChrome.changed(CameraMode.VIDEO, CameraMode.SLOW_MOTION),
-        )
+    fun slowMotionShowsVideoControlsWithoutLensSelectorAndFlip() {
+        val chrome = ModeChrome.visibleIn(CameraMode.SLOW_MOTION)
+        assertTrue(ModeChrome.VIDEO_QUALITY_BUTTON in chrome)
+        assertTrue(ModeChrome.VIDEO_FRAME_RATE_BUTTON in chrome)
+        assertTrue(ModeChrome.VIDEO_DYNAMIC_RANGE_BUTTON in chrome)
+        assertFalse(ModeChrome.VIDEO_STABILIZATION_BUTTON in chrome)
+        assertTrue(ModeChrome.MIC_BUTTON in chrome)
+        assertFalse(ModeChrome.LENS_SELECTOR in chrome)
+        assertFalse(ModeChrome.FLIP_CAMERA_BUTTON in chrome)
     }
 
     @Test
-    fun proDiffersFromPhotoByTheEffectButtonAndProToolbar() {
+    fun proShowsPhotoOptionsAndProToolbar() {
         assertEquals(
-            setOf(ModeChrome.EFFECT_BUTTON, ModeChrome.PRO_TOOLBAR),
-            ModeChrome.changed(CameraMode.PRO, CameraMode.PHOTO),
+            setOf(
+                ModeChrome.PRO_BUTTON,
+                ModeChrome.LENS_SELECTOR,
+                ModeChrome.FLIP_CAMERA_BUTTON,
+                ModeChrome.PRO_TOOLBAR,
+                ModeChrome.ASPECT_RATIO_BUTTON,
+                ModeChrome.TIMER_BUTTON,
+                ModeChrome.GRID_BUTTON,
+                ModeChrome.SETTINGS_BUTTON,
+            ),
+            ModeChrome.visibleIn(CameraMode.PRO),
         )
     }
 
@@ -54,19 +90,6 @@ class ModeChromeTest {
     }
 
     @Test
-    fun everySwitchToOrFromProFades() {
-        for (mode in CameraMode.entries) {
-            if (mode == CameraMode.PRO) {
-                continue
-            }
-            assertTrue(ModeChrome.PRO_TOOLBAR in ModeChrome.changed(CameraMode.PRO, mode))
-            assertTrue(ModeChrome.PRO_TOOLBAR in ModeChrome.changed(mode, CameraMode.PRO))
-            assertTrue(ModeChrome.hasVisibleChange(CameraMode.PRO, mode))
-            assertTrue(ModeChrome.hasVisibleChange(mode, CameraMode.PRO))
-        }
-    }
-
-    @Test
     fun qrSwapsCommonControlsForGoogleLens() {
         assertEquals(
             setOf(
@@ -76,60 +99,6 @@ class ModeChromeTest {
             ),
             ModeChrome.visibleIn(CameraMode.QR),
         )
-        assertFalse(ModeChrome.PRO_BUTTON in ModeChrome.visibleIn(CameraMode.QR))
-        assertFalse(ModeChrome.TIMER_BUTTON in ModeChrome.visibleIn(CameraMode.QR))
-    }
-
-    @Test
-    fun changeIsSymmetricAndEmptyForTheSameMode() {
-        for (from in CameraMode.entries) {
-            assertTrue(ModeChrome.changed(from, from).isEmpty())
-            for (to in CameraMode.entries) {
-                assertEquals(ModeChrome.changed(from, to), ModeChrome.changed(to, from))
-                if (from != to) {
-                    assertTrue(ModeChrome.changed(from, to).isNotEmpty())
-                }
-            }
-        }
-    }
-
-    @Test
-    fun everyChromeChangesInSomeSwitch() {
-        val seen = CameraMode.entries.flatMap { from ->
-            CameraMode.entries.flatMap { to -> ModeChrome.changed(from, to) }
-        }.toSet()
-        assertEquals(ModeChrome.entries.toSet(), seen)
-    }
-
-    @Test
-    fun switchesThatOnlyReshuffleTheOptionsPaletteAreAppliedWithoutAFade() {
-        assertFalse(ModeChrome.hasVisibleChange(CameraMode.PHOTO, CameraMode.VIDEO))
-        assertFalse(ModeChrome.hasVisibleChange(CameraMode.VIDEO, CameraMode.PHOTO))
-    }
-
-    @Test
-    fun appearingBottomBarControlsMakeTheSwitchVisible() {
-        assertEquals(
-            setOf(ModeChrome.LENS_SELECTOR, ModeChrome.FLIP_CAMERA_BUTTON),
-            ModeChrome.changed(CameraMode.SLOW_MOTION, CameraMode.VIDEO),
-        )
-        assertTrue(ModeChrome.hasVisibleChange(CameraMode.SLOW_MOTION, CameraMode.VIDEO))
-        assertTrue(ModeChrome.hasVisibleChange(CameraMode.VIDEO, CameraMode.SLOW_MOTION))
-        assertTrue(ModeChrome.hasVisibleChange(CameraMode.QR, CameraMode.VIDEO))
-        assertTrue(ModeChrome.hasVisibleChange(CameraMode.VIDEO, CameraMode.QR))
-        assertTrue(ModeChrome.hasVisibleChange(CameraMode.PHOTO, CameraMode.QR))
-        assertTrue(ModeChrome.hasVisibleChange(CameraMode.PHOTO, CameraMode.SLOW_MOTION))
-    }
-
-    @Test
-    fun everySwitchToOrFromQrIsVisible() {
-        for (mode in CameraMode.entries) {
-            if (mode == CameraMode.QR) {
-                continue
-            }
-            assertTrue(ModeChrome.hasVisibleChange(mode, CameraMode.QR))
-            assertTrue(ModeChrome.hasVisibleChange(CameraMode.QR, mode))
-        }
     }
 
     @Test

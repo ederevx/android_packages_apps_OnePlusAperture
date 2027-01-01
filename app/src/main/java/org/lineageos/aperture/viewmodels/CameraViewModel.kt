@@ -100,7 +100,9 @@ import org.lineageos.aperture.models.IslandItem
 import org.lineageos.aperture.models.ManualControlPresets
 import org.lineageos.aperture.models.ManualControls
 import org.lineageos.aperture.models.NoiseReductionMode
+import org.lineageos.aperture.models.PhotoCapabilityPolicy
 import org.lineageos.aperture.models.PhotoOutputFormat
+import org.lineageos.aperture.models.PreferenceReconciliationPolicy
 import org.lineageos.aperture.models.Rotation
 import org.lineageos.aperture.models.ShadingMode
 import org.lineageos.aperture.models.SlowMotionOptions
@@ -227,6 +229,12 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
      * Whether the current session is in single capture mode.
      */
     val inSingleCaptureMode = MutableStateFlow(false)
+
+    /**
+     * Whether a toolbar preference toggle is waiting for its configuration rebuild.
+     */
+    private val preferenceToggleInFlight = MutableStateFlow(false)
+    private var preferenceToggleGeneration = 0L
 
     private val _cameraConfiguration = MutableStateFlow<CameraConfiguration?>(null)
     val cameraConfiguration = _cameraConfiguration
@@ -907,6 +915,21 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
         )
 
     /**
+     * Extension modes actually available on the active camera.
+     */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val photoExtensionModes = cameraConfiguration
+        .mapLatest { cameraConfiguration ->
+            cameraConfiguration.camera.supportedExtensionModes
+        }
+        .flowOn(Dispatchers.IO)
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(),
+            initialValue = emptySet(),
+        )
+
+    /**
      * Whether the user should be able to select a photo effect.
      */
     @androidx.annotation.OptIn(ExperimentalZeroShutterLag::class)
@@ -915,7 +938,7 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
         photoCaptureMode,
     ) { cameraConfiguration, photoCaptureMode ->
         // The camera mode check belongs to the UI, which applies it together with the
-        // displayed mode so the button never flickers while the mode chrome fades.
+        // displayed mode so the button never flickers while the mode switches.
         photoCaptureMode != ImageCapture.CAPTURE_MODE_ZERO_SHUTTER_LAG &&
                 cameraConfiguration.camera.supportedExtensionModes.size > 1
     }
@@ -931,6 +954,47 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
             viewModelScope,
             started = SharingStarted.WhileSubscribed(),
             initialValue = false,
+        )
+
+    data class PhotoUltraHdrUiState(
+        val visible: Boolean,
+        val enabled: Boolean,
+        val selected: Boolean,
+    )
+
+    val photoUltraHdrUiState = combine(
+        cameraConfiguration,
+        cameraState,
+        inSingleCaptureMode,
+    ) { configuration, state, inSingleCapture ->
+        val photo = configuration as? CameraConfiguration.Photo
+        val supportsUltraHdr = photo?.camera?.supportedPhotoOutputFormats?.contains(
+            PhotoOutputFormat.JPEG_ULTRA_HDR
+        ) == true
+        val visible = PhotoCapabilityPolicy.shouldShowUltraHdrShortcut(
+            cameraMode = configuration.cameraMode,
+            extensionMode = photo?.extensionMode ?: ExtensionMode.NONE,
+            inSingleCapture = inSingleCapture,
+            photoOutputFormat = photo?.photoOutputFormat,
+            supportsUltraHdr = supportsUltraHdr,
+        )
+        PhotoUltraHdrUiState(
+            visible = visible,
+            enabled = visible && state == CameraState.IDLE,
+            selected = PhotoCapabilityPolicy.isUltraHdrSelected(photo?.photoOutputFormat),
+        )
+    }.combine(preferenceToggleInFlight) { uiState, toggleInFlight ->
+        uiState.copy(enabled = uiState.enabled && !toggleInFlight)
+    }
+        .flowOn(Dispatchers.IO)
+        .stateIn(
+            viewModelScope,
+            started = SharingStarted.WhileSubscribed(),
+            initialValue = PhotoUltraHdrUiState(
+                visible = false,
+                enabled = false,
+                selected = false,
+            ),
         )
 
     // Video
@@ -1082,6 +1146,44 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
             else -> false
         }
     }
+
+    data class VideoStabilizationUiState(
+        val visible: Boolean,
+        val enabled: Boolean,
+        val requested: Boolean,
+    )
+
+    val videoStabilizationUiState = combine(
+        cameraConfiguration,
+        cameraState,
+        isSlowMotionActive,
+        isStoppingVideoRecording,
+        videoRecordingIsSlowMotion,
+    ) { configuration, state, slowMotionActive, stopping, recordingSlowMotion ->
+        val video = configuration as? CameraConfiguration.Video
+        val visible = video != null &&
+            video.cameraMode == CameraMode.VIDEO &&
+            video.camera.supportsVideoStabilization &&
+            !slowMotionActive &&
+            !recordingSlowMotion
+        VideoStabilizationUiState(
+            visible = visible,
+            enabled = visible && state == CameraState.IDLE && !stopping,
+            requested = video?.enableVideoStabilization == true,
+        )
+    }.combine(preferenceToggleInFlight) { uiState, toggleInFlight ->
+        uiState.copy(enabled = uiState.enabled && !toggleInFlight)
+    }
+        .flowOn(Dispatchers.IO)
+        .stateIn(
+            viewModelScope,
+            started = SharingStarted.WhileSubscribed(),
+            initialValue = VideoStabilizationUiState(
+                visible = false,
+                enabled = false,
+                requested = false,
+            ),
+        )
 
     /**
      * Video mic mode.
@@ -1366,11 +1468,17 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
                     preferencesRepository.distortionCorrectionMode,
                     preferencesRepository.hotPixelMode,
                 ) { }.drop(1).collectLatest {
-                    updateConfiguration<CameraConfiguration> { cameraConfiguration ->
-                        createInitialCameraConfiguration(
-                            camera = cameraConfiguration.camera,
-                            cameraMode = cameraConfiguration.cameraMode,
-                        )
+                    val generation = preferenceToggleGeneration
+                    try {
+                        reconcilePreferenceConfiguration()
+                    } finally {
+                        if (PreferenceReconciliationPolicy.shouldClearToggleGuard(
+                                generation,
+                                preferenceToggleGeneration,
+                            )
+                        ) {
+                            preferenceToggleInFlight.value = false
+                        }
                     }
                 }
             }
@@ -2439,6 +2547,56 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
     }
 
     /**
+     * Toggle whether JPEG Ultra HDR is used for ordinary photos.
+     */
+    fun togglePhotoUltraHdr(): Boolean {
+        val photo = _cameraConfiguration.value as? CameraConfiguration.Photo ?: return false
+
+        if (photo.cameraMode != CameraMode.PHOTO ||
+            inSingleCaptureMode.value ||
+            photo.extensionMode != ExtensionMode.NONE ||
+            PhotoOutputFormat.JPEG_ULTRA_HDR !in photo.camera.supportedPhotoOutputFormats ||
+            photo.photoOutputFormat !in setOf(
+                PhotoOutputFormat.JPEG,
+                PhotoOutputFormat.JPEG_ULTRA_HDR,
+            ) ||
+            preferenceToggleInFlight.value ||
+            !canRestartCamera()
+        ) {
+            return false
+        }
+
+        preferenceToggleGeneration++
+        preferenceToggleInFlight.value = true
+        preferencesRepository.usePhotoJpegUltraHdr.value =
+            !preferencesRepository.usePhotoJpegUltraHdr.value
+        return true
+    }
+
+    /**
+     * Toggle standard video stabilization for ordinary Video.
+     */
+    fun toggleVideoStabilization(): Boolean {
+        val video = _cameraConfiguration.value as? CameraConfiguration.Video ?: return false
+
+        if (video.cameraMode != CameraMode.VIDEO ||
+            !video.camera.supportsVideoStabilization ||
+            isSlowMotionOwned ||
+            isStoppingVideoRecording.value ||
+            preferenceToggleInFlight.value ||
+            !canRestartCamera()
+        ) {
+            return false
+        }
+
+        preferenceToggleGeneration++
+        preferenceToggleInFlight.value = true
+        preferencesRepository.videoStabilization.value =
+            !preferencesRepository.videoStabilization.value
+        return true
+    }
+
+    /**
      * Cycle the extension mode.
      */
     fun cycleExtensionMode(): Boolean {
@@ -3040,37 +3198,28 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
                 else -> requestedCaptureMode
             }
 
+            val extensionMode = PhotoCapabilityPolicy.extensionMode(
+                requested = preferencesRepository.photoEffect.value,
+                supported = camera.supportedExtensionModes,
+                isPro = isPro,
+            )
             val usePhotoJpegUltraHdr = preferencesRepository.usePhotoJpegUltraHdr.value
             val enableRawImageCapture = preferencesRepository.enableRawImageCapture.value
             val disableJpegWithRaw = preferencesRepository.disableJpegWithRaw.value
-            val photoOutputFormat = when {
-                isPro || inSingleCaptureMode.value -> PhotoOutputFormat.JPEG
-
-                enableRawImageCapture
-                        && disableJpegWithRaw
-                        && camera.supportedPhotoOutputFormats.contains(
-                    PhotoOutputFormat.RAW
-                ) -> PhotoOutputFormat.RAW
-
-                enableRawImageCapture && camera.supportedPhotoOutputFormats.contains(
-                    PhotoOutputFormat.RAW_JPEG
-                ) -> PhotoOutputFormat.RAW_JPEG
-
-                usePhotoJpegUltraHdr && camera.supportedPhotoOutputFormats.contains(
-                    PhotoOutputFormat.JPEG_ULTRA_HDR
-                ) -> PhotoOutputFormat.JPEG_ULTRA_HDR
-
-                else -> PhotoOutputFormat.JPEG
-            }
+            val photoOutputFormat = PhotoCapabilityPolicy.photoOutputFormat(
+                isPro = isPro,
+                inSingleCapture = inSingleCaptureMode.value,
+                enableRawImageCapture = enableRawImageCapture,
+                disableJpegWithRaw = disableJpegWithRaw,
+                usePhotoJpegUltraHdr = usePhotoJpegUltraHdr,
+                extensionMode = extensionMode,
+                supported = camera.supportedPhotoOutputFormats.toSet(),
+            )
 
             CameraConfiguration.Photo(
                 camera = camera,
                 cameraMode = cameraMode,
-                extensionMode = if (isPro) {
-                    ExtensionMode.NONE
-                } else {
-                    preferencesRepository.photoEffect.value
-                },
+                extensionMode = extensionMode,
                 camera2Options = buildPhotoCamera2Options(camera, photoCaptureMode),
                 photoCaptureMode = photoCaptureMode,
                 photoAspectRatio = preferencesRepository.photoAspectRatio.value,
@@ -3213,6 +3362,55 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
                     && HotPixelMode.ALLOWED_MODES_ON_VIDEO_MODE.contains(it)
         },
     )
+
+    private suspend fun reconcilePreferenceConfiguration() {
+        while (currentCoroutineContext().isActive) {
+            combine(
+                cameraState,
+                isStoppingVideoRecording,
+                videoRecordingIsSlowMotion,
+                cameraConfiguration,
+            ) { state, stopping, slowRecording, configuration ->
+                PreferenceReconciliationPolicy.canApply(
+                    cameraState = state,
+                    stopping = stopping,
+                    slowMotionRecording = slowRecording,
+                    cameraMode = configuration.cameraMode,
+                )
+            }.first { it }
+
+            val applied = rebindMutex.withLock {
+                currentCoroutineContext().ensureActive()
+
+                val current = _cameraConfiguration.value ?: return@withLock false
+                if (!PreferenceReconciliationPolicy.canApply(
+                        cameraState = cameraState.value,
+                        stopping = isStoppingVideoRecording.value,
+                        slowMotionRecording = videoRecordingIsSlowMotion.value,
+                        cameraMode = current.cameraMode,
+                    ) ||
+                    !canRestartCamera() ||
+                    isSlowMotionOwned
+                ) {
+                    return@withLock false
+                }
+
+                val updated = createInitialCameraConfiguration(
+                    camera = current.camera,
+                    cameraMode = current.cameraMode,
+                )
+                if (updated == current) {
+                    return@withLock true
+                }
+
+                publishCameraConfiguration(updated)
+                _cameraConfiguration.value == updated
+            }
+            if (applied) {
+                return
+            }
+        }
+    }
 
     /**
      * Reconfigure the camera session. This helper method will also handle concurrency.

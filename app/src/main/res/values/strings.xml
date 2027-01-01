@@ -44,6 +44,8 @@
     <string name="effect_none">NONE</string>
     <string name="effect_bokeh" translatable="false">BOKEH</string>
     <string name="effect_hdr" translatable="false">HDR</string>
+    <string name="effect_hdr_on">HDR ON</string>
+    <string name="effect_hdr_off">HDR OFF</string>
     <string name="effect_night">NIGHT</string>
     <string name="effect_face_retouch">FACE RETOUCH</string>
     <string name="effect_auto">AUTO</string>
@@ -222,6 +224,14 @@
     <!-- Video Preferences -->
     <string name="video_stabilization_title">Enable video stabilization</string>
     <string name="video_stabilization_summary">When available, enable video stabilization to reduce camera vibrations during recording</string>
+    <string name="video_stabilization_on">EIS ON</string>
+    <string name="video_stabilization_off">EIS OFF</string>
+    <string name="video_stabilization_on_description">Video stabilization requested. Tap to disable.</string>
+    <string name="video_stabilization_off_description">Video stabilization disabled. Tap to enable.</string>
+    <string name="photo_ultra_hdr_on">Ultra HDR ON</string>
+    <string name="photo_ultra_hdr_off">Ultra HDR OFF</string>
+    <string name="photo_ultra_hdr_on_description">JPEG Ultra HDR selected. Tap to disable.</string>
+    <string name="photo_ultra_hdr_off_description">JPEG Ultra HDR disabled. Tap to enable.</string>
     <string name="video_mirror_mode_title">Enable video mirroring</string>
 
     <!-- Advanced Preferences -->
