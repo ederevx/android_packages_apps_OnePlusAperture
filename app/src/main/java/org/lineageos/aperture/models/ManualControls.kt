@@ -42,6 +42,12 @@ data class ManualControls(
                     exposure.exposureTimeNs <= maxFrameDurationNs
 
         companion object {
+            // Pro shutter limits in Camera2 nanoseconds.
+            private const val MIN_EXPOSURE_TIME_NS =
+                1_000_000_000L / 16_000L
+            private const val MAX_EXPOSURE_TIME_NS =
+                30L * 1_000_000_000L
+
             fun fromCamera(
                 isBackFacing: Boolean,
                 hasManualSensorCapability: Boolean,
@@ -69,14 +75,19 @@ data class ManualControls(
                     return null
                 }
 
-                val upperExposure = minOf(exposure.last, maxDuration)
-                if (exposure.first > upperExposure) {
+                val lowerExposure = maxOf(exposure.first, MIN_EXPOSURE_TIME_NS)
+                val upperExposure = minOf(
+                    exposure.last,
+                    maxDuration,
+                    MAX_EXPOSURE_TIME_NS,
+                )
+                if (lowerExposure > upperExposure) {
                     return null
                 }
 
                 return ExposureLimits(
                     sensitivity = sensitivity,
-                    exposureTimeNs = exposure.first..upperExposure,
+                    exposureTimeNs = lowerExposure..upperExposure,
                     maxFrameDurationNs = maxDuration,
                 )
             }
