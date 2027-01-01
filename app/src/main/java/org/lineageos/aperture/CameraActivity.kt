@@ -51,11 +51,13 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.appcompat.app.AppCompatActivity
+import androidx.camera.camera2.interop.Camera2CameraControl
 import androidx.camera.camera2.interop.CaptureRequestOptions
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.AspectRatio
 import androidx.camera.core.ExperimentalZeroShutterLag
 import androidx.camera.core.ImageCapture
+import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.MirrorMode
 import androidx.camera.core.resolutionselector.AspectRatioStrategy
 import androidx.camera.core.resolutionselector.ResolutionSelector
@@ -98,6 +100,7 @@ import com.google.android.material.slider.Slider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
@@ -109,7 +112,9 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.guava.await
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.resume
 import org.lineageos.aperture.ext.camera2CameraControl
 import org.lineageos.aperture.ext.flashMode
 import org.lineageos.aperture.ext.mapToRange
@@ -143,6 +148,8 @@ import org.lineageos.aperture.models.GridMode
 import org.lineageos.aperture.models.HardwareKey
 import org.lineageos.aperture.models.ManualControlPresets
 import org.lineageos.aperture.models.ManualControls
+import org.lineageos.aperture.models.ManualExposurePolicy
+import org.lineageos.aperture.models.ManualPhotoReleasePolicy
 import org.lineageos.aperture.models.ModeChrome
 import org.lineageos.aperture.models.MediaType
 import org.lineageos.aperture.models.Permission
@@ -152,6 +159,7 @@ import org.lineageos.aperture.models.PhotoOutputFormat
 import org.lineageos.aperture.models.PreviewAspectRatio
 import org.lineageos.aperture.models.ProDropdownGeometry
 import org.lineageos.aperture.models.ProToolbarReveal
+import org.lineageos.aperture.models.RepeatingRequestCache
 import org.lineageos.aperture.models.Rotation
 import org.lineageos.aperture.models.ThermalStatus
 import org.lineageos.aperture.models.TimerMode
@@ -174,6 +182,9 @@ import org.lineageos.aperture.ui.views.PreviewBlurView
 import org.lineageos.aperture.ui.views.VerticalSlider
 import org.lineageos.aperture.utils.ExifUtils
 import org.lineageos.aperture.utils.GoogleLensUtils
+import org.lineageos.aperture.utils.ManualPhotoCaptureHandler
+import org.lineageos.aperture.utils.ManualPhotoRequest
+import org.lineageos.aperture.utils.ManualPhotoSession
 import org.lineageos.aperture.utils.PermissionsManager
 import org.lineageos.aperture.utils.ShortcutsUtils
 import org.lineageos.aperture.utils.SlowMotionSession
@@ -183,6 +194,7 @@ import java.io.ByteArrayInputStream
 import java.io.FileNotFoundException
 import java.io.InputStream
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.roundToLong
 import androidx.camera.core.CameraState as CameraXCameraState
@@ -267,6 +279,21 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
 
     private var pendingChromeMode: CameraMode? = null
     private var previewBlurAnimator: ValueAnimator? = null
+    private val bindingRestart = MutableStateFlow(0)
+    private var manualPhotoJob: Job? = null
+    private var manualPhotoCaptureHandler: ManualPhotoCaptureHandler? = null
+    private data class PendingPhotoZoom(
+        val cameraId: String,
+        val ratio: Float,
+    )
+    private var pendingOrdinaryZoom: PendingPhotoZoom? = null
+    private data class PendingManualRelease(
+        val revision: Long,
+        val provider: androidx.camera.lifecycle.ProcessCameraProvider,
+        val session: ManualPhotoSession,
+    )
+    private var pendingManualRelease: PendingManualRelease? = null
+    private val manualPhotoReleasePolicy = ManualPhotoReleasePolicy()
 
     private data class ManualToolbarSnapshot(
         val cameraMode: CameraMode,
@@ -493,7 +520,25 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
     @Suppress("ClickableViewAccessibility")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (savedInstanceState != null) {
+            manualPhotoReleasePolicy.captureInheritedRevision(
+                viewModel.manualPhotoOwnershipRevision()
+            )
+        }
         setupManualToolbar()
+
+        viewModel.manualPhotoCaptureHandler = ManualPhotoCaptureHandler { request ->
+            if (manualPhotoJob?.isActive == true) {
+                false
+            } else {
+                manualPhotoJob = lifecycleScope.launch {
+                    executeManualPhotoCapture(request)
+                }
+                true
+            }
+        }.also {
+            manualPhotoCaptureHandler = it
+        }
 
         onBackPressedDispatcher.addCallback(this, slowMotionBackCallback)
         onBackPressedDispatcher.addCallback(this, optionsToolbarBackCallback)
@@ -933,6 +978,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         if (viewModel.isSlowMotionOwned) {
             viewModel.interruptSlowMotion()
         }
+        manualPhotoJob?.cancel()
         slowMotionBackCallback.isEnabled = false
         optionsToolbarBackCallback.isEnabled = false
         super.onStop()
@@ -941,9 +987,21 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
     override fun onResume() {
         super.onResume()
         viewModel.setSlowMotionLaunchAllowed(isSlowMotionLaunchAllowed())
+        lifecycleScope.launch {
+            retryManualPhotoRelease()
+        }
     }
 
     override fun onDestroy() {
+        manualPhotoCaptureHandler?.let { handler ->
+            if (viewModel.manualPhotoCaptureHandler === handler) {
+                viewModel.manualPhotoCaptureHandler = null
+            }
+        }
+        pendingManualRelease?.let { pending ->
+            pendingManualRelease = null
+            finishManualPhotoRelease(pending.revision)
+        }
         // Detach CameraController from ScreenFlashView
         screenFlashView.setController(null)
 
@@ -1056,7 +1114,9 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         }
 
         launch {
-            viewModel.cameraConfiguration.collectLatest { configuration ->
+            combine(viewModel.cameraConfiguration, bindingRestart) { configuration, _ ->
+                configuration
+            }.collectLatest { configuration ->
                 val bindingRevision = viewModel.beginCameraBinding(configuration)
                     ?: return@collectLatest
                 var bindingPreviewObserver: Observer<PreviewView.StreamState>? = null
@@ -1070,6 +1130,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
 
                     viewModel.cameraState.first { it == CameraState.IDLE }
                     val binding = viewModel.runCameraBinding(bindingRevision) {
+                        restoreOrdinaryPhotoPreview()
                         bindCameraUseCases(configuration)
                         proToolbarReveal.onBindingStarted(
                             bindingRevision,
@@ -1096,7 +1157,34 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                         return@collectLatest
                     }
 
+                    pendingOrdinaryZoom?.let { pending ->
+                        if (pending.cameraId != configuration.camera.cameraId) {
+                            pendingOrdinaryZoom = null
+                        } else {
+                            try {
+                                viewModel.cameraController
+                                    .setZoomRatio(pending.ratio)
+                                    .await()
+                                if (pendingOrdinaryZoom === pending) {
+                                    pendingOrdinaryZoom = null
+                                }
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                Log.w(
+                                    LOG_TAG,
+                                    "Unable to restore zoom after manual photo",
+                                    e,
+                                )
+                                pendingOrdinaryZoom = null
+                                viewModel.onCameraBindingFailed(bindingRevision)
+                                return@collectLatest
+                            }
+                        }
+                    }
+
                     var wasManualFocusActive = false
+                    val requestCache = RepeatingRequestCache<Pair<CameraConfiguration, ManualControls?>>()
                     viewModel.captureRequestState.collectLatest request@{ state ->
                         val currentState = state ?: return@request
 
@@ -1134,11 +1222,27 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                                 wasManualFocusActive = manualFocusActive
                             }
 
-                            val options = buildCaptureRequestOptions(
+                            val repeatingControls = repeatingManualControls(
                                 configuration,
                                 currentState.manualControls,
                             )
-                            control.setCaptureRequestOptions(options).await()
+                            val requestKey = configuration to repeatingControls
+                            if (requestCache.beginApply(requestKey)) {
+                                val options = buildCaptureRequestOptions(
+                                    configuration,
+                                    currentState.manualControls,
+                                )
+                                control.setCaptureRequestOptions(options).await()
+                                if (!viewModel.isCurrentCaptureRequestState(
+                                        bindingRevision,
+                                        currentState,
+                                        configuration,
+                                    )
+                                ) {
+                                    return@request
+                                }
+                                requestCache.markApplied(requestKey)
+                            }
 
                             viewModel.onCaptureRequestApplied(currentState.revision)
 
@@ -2395,6 +2499,291 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         }
     }
 
+    private suspend fun executeManualPhotoCapture(request: ManualPhotoRequest) {
+        var provider: androidx.camera.lifecycle.ProcessCameraProvider? = null
+        var session: ManualPhotoSession? = null
+        var ownershipStarted = false
+        var ordinaryDetached = false
+        var captureDispatched = false
+        val terminalForwarded = AtomicBoolean(false)
+
+        fun forwardError(exception: ImageCaptureException) {
+            if (terminalForwarded.compareAndSet(false, true)) {
+                try {
+                    request.callback.onError(exception)
+                } catch (e: Exception) {
+                    Log.w(LOG_TAG, "Manual photo error callback failed", e)
+                }
+            }
+        }
+
+        fun forwardSaved(output: ImageCapture.OutputFileResults) {
+            if (terminalForwarded.compareAndSet(false, true)) {
+                try {
+                    request.callback.onImageSaved(output)
+                } catch (e: Exception) {
+                    Log.w(LOG_TAG, "Manual photo saved callback failed", e)
+                }
+            }
+        }
+
+        if (!viewModel.beginManualPhotoOwnership(request)) {
+            forwardError(
+                ImageCaptureException(
+                    ImageCapture.ERROR_CAPTURE_FAILED,
+                    "Manual photo request is no longer current",
+                    null,
+                )
+            )
+            viewModel.abortUnstartedManualPhotoCapture()
+            return
+        }
+        ownershipStarted = true
+
+        try {
+            val resolvedProvider = withContext(Dispatchers.IO) {
+                viewModel.getCameraProvider()
+            }
+            provider = resolvedProvider
+
+            if (!viewModel.hasManualPhotoOwnership(request.requestRevision)) {
+                error("Manual photo ownership was lost")
+            }
+
+            val viewPort = viewFinder.viewPort ?: error("Viewfinder viewport is unavailable")
+            val targetRotation = captureRotation(request.rotation)
+
+            try {
+                if (viewModel.cameraController.flashMode == FlashMode.TORCH) {
+                    viewModel.cameraController.enableTorch(false).await()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(LOG_TAG, "Unable to disable torch for manual photo", e)
+            }
+
+            if (!viewModel.hasManualPhotoOwnership(request.requestRevision)) {
+                error("Manual photo ownership was lost")
+            }
+
+            request.zoomRatio?.let {
+                pendingOrdinaryZoom = PendingPhotoZoom(
+                    request.configuration.camera.cameraId,
+                    it,
+                )
+            }
+            ordinaryDetached = true
+            screenFlashView.setController(null)
+            viewFinder.controller = null
+            viewModel.cameraController.unbind()
+
+            val manualSession = ManualPhotoSession.create(
+                request.configuration,
+                request.exposure,
+                targetRotation,
+            )
+            session = manualSession
+            manualSession.attachPreview(viewFinder.surfaceProvider)
+            val camera = manualSession.bind(
+                resolvedProvider,
+                this,
+                request.configuration.camera.cameraSelector,
+                viewPort,
+            )
+
+            if (!viewModel.hasManualPhotoOwnership(request.requestRevision)) {
+                error("Manual photo ownership was lost")
+            }
+
+            val control = Camera2CameraControl.from(camera.cameraControl)
+            val options = buildCaptureRequestOptions(
+                request.configuration,
+                request.controls,
+            )
+            control.setCaptureRequestOptions(options).await()
+            if (!viewModel.hasManualPhotoOwnership(request.requestRevision)) {
+                error("Manual photo ownership was lost")
+            }
+
+            request.zoomRatio?.let { ratio ->
+                try {
+                    camera.cameraControl.setZoomRatio(ratio).await()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    throw IllegalStateException("Unable to restore zoom for manual photo", e)
+                }
+            }
+
+            if (!viewModel.hasManualPhotoOwnership(request.requestRevision)) {
+                error("Manual photo ownership was lost")
+            }
+
+            suspendCancellableCoroutine<Unit> { continuation ->
+                captureDispatched = true
+                manualSession.takePicture(
+                    request.outputOptions,
+                    ContextCompat.getMainExecutor(this),
+                    object : ImageCapture.OnImageSavedCallback {
+                        override fun onCaptureStarted() {
+                            if (viewModel.hasManualPhotoOwnership(request.requestRevision)) {
+                                request.callback.onCaptureStarted()
+                            }
+                        }
+
+                        override fun onImageSaved(output: ImageCapture.OutputFileResults) {
+                            try {
+                                forwardSaved(output)
+                            } finally {
+                                if (continuation.isActive) {
+                                    continuation.resume(Unit)
+                                }
+                            }
+                        }
+
+                        override fun onError(exception: ImageCaptureException) {
+                            try {
+                                forwardError(exception)
+                            } finally {
+                                if (continuation.isActive) {
+                                    continuation.resume(Unit)
+                                }
+                            }
+                        }
+                    },
+                )
+            }
+        } catch (e: CancellationException) {
+            Log.w(LOG_TAG, "Manual photo capture interrupted", e)
+            if (!captureDispatched) {
+                forwardError(
+                    ImageCaptureException(
+                        ImageCapture.ERROR_CAMERA_CLOSED,
+                        "Manual photo capture interrupted",
+                        e,
+                    )
+                )
+            }
+            throw e
+        } catch (e: Exception) {
+            Log.w(LOG_TAG, "Manual photo capture failed", e)
+            forwardError(
+                ImageCaptureException(
+                    ImageCapture.ERROR_CAPTURE_FAILED,
+                    "Manual photo capture failed",
+                    e,
+                )
+            )
+        } finally {
+            var released = true
+            try {
+                val currentProvider = provider
+                val currentSession = session
+                if (currentProvider != null && currentSession != null) {
+                    try {
+                        currentSession.clearPreviewSurfaceProvider()
+                    } catch (e: Exception) {
+                        Log.w(LOG_TAG, "Unable to clear manual preview provider", e)
+                    }
+                    released = currentSession.unbind(currentProvider)
+                }
+            } catch (e: Exception) {
+                Log.w(LOG_TAG, "Unable to release manual photo session", e)
+                released = false
+            } finally {
+                try {
+                    if (released && ordinaryDetached) {
+                        restoreOrdinaryPhotoPreview()
+                    }
+                } catch (e: Exception) {
+                    Log.w(LOG_TAG, "Unable to restore ordinary preview after manual photo", e)
+                } finally {
+                    if (ownershipStarted) {
+                        if (released) {
+                            finishManualPhotoRelease(request.requestRevision)
+                        } else {
+                            Log.e(LOG_TAG, "Manual photo session remained bound")
+                            val currentProvider = provider
+                            val currentSession = session
+                            if (currentProvider != null && currentSession != null) {
+                                manualPhotoReleasePolicy.recordFailedRelease(
+                                    request.requestRevision,
+                                )
+                                pendingManualRelease = PendingManualRelease(
+                                    request.requestRevision,
+                                    currentProvider,
+                                    currentSession,
+                                )
+                            }
+                            viewModel.onManualPhotoReleaseFailed(request.requestRevision)
+                        }
+                    } else if (released) {
+                        bindingRestart.value++
+                    }
+                }
+            }
+        }
+    }
+
+    private fun finishManualPhotoRelease(revision: Long) {
+        if (viewModel.hasManualPhotoOwnership(revision) &&
+            viewModel.completeManualPhotoCapture(revision) &&
+            viewModel.endManualPhotoOwnership(revision)
+        ) {
+            manualPhotoReleasePolicy.clear()
+            bindingRestart.value++
+        }
+    }
+
+    private suspend fun retryManualPhotoRelease() {
+        val inheritedRevision = manualPhotoReleasePolicy.consumeInheritedRevision(
+            manualJobActive = manualPhotoJob?.isActive == true,
+            ownershipRevision = viewModel.manualPhotoOwnershipRevision(),
+        )
+        val pending = pendingManualRelease
+        if (pending != null) {
+            if (!manualPhotoReleasePolicy.canRecover(
+                    viewModel.manualPhotoOwnershipRevision()
+                )
+            ) {
+                pendingManualRelease = null
+                return
+            }
+            val released = try {
+                pending.session.unbind(pending.provider)
+            } catch (e: Exception) {
+                Log.w(LOG_TAG, "Unable to retry manual photo session release", e)
+                false
+            }
+            if (!released) {
+                viewModel.onManualPhotoReleaseFailed(pending.revision)
+                return
+            }
+            pendingManualRelease = null
+            manualPhotoReleasePolicy.completeRecovery(pending.revision)
+            finishManualPhotoRelease(pending.revision)
+            return
+        }
+
+        if (inheritedRevision != null) {
+            finishManualPhotoRelease(inheritedRevision)
+        }
+    }
+
+    private fun captureRotation(rotation: Rotation): Int = when (rotation) {
+        Rotation.ROTATION_0 -> Surface.ROTATION_0
+        Rotation.ROTATION_90 -> Surface.ROTATION_270
+        Rotation.ROTATION_180 -> Surface.ROTATION_180
+        Rotation.ROTATION_270 -> Surface.ROTATION_90
+    }
+
+    private fun restoreOrdinaryPhotoPreview() {
+        viewFinder.controller = viewModel.cameraController
+        screenFlashView.setController(viewModel.cameraController)
+        screenFlashView.setScreenFlashWindow(window)
+    }
+
     /**
      * Rebind cameraProvider use cases
      */
@@ -2605,6 +2994,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
 
         val options = configuration.camera2Options
         val video = configuration as? CameraConfiguration.Video
+        val repeatingControls = repeatingManualControls(configuration, manualControls)
 
         return CaptureRequestOptions.Builder()
             .setFrameRate(video?.videoFrameRate)
@@ -2623,8 +3013,23 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
             .setColorCorrectionAberrationMode(options.colorCorrectionAberrationMode)
             .setDistortionCorrectionMode(options.distortionCorrectionMode)
             .setHotPixelMode(options.hotPixelMode)
-            .setManualControls(manualControls)
+            .setManualControls(repeatingControls)
             .build()
+    }
+
+    private fun repeatingManualControls(
+        configuration: CameraConfiguration,
+        manualControls: ManualControls?,
+    ): ManualControls? = if (
+        configuration is CameraConfiguration.Photo &&
+        configuration.cameraMode == CameraMode.PRO
+    ) {
+        ManualExposurePolicy.resolve(
+            manualControls,
+            configuration.camera.previewExposureLimitNs,
+        ).repeating
+    } else {
+        manualControls
     }
 
     private fun updateGalleryButton(uri: Uri?, fromCapture: Boolean) {

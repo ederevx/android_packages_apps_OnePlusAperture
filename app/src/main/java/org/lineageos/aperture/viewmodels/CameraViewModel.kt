@@ -100,6 +100,8 @@ import org.lineageos.aperture.models.HotPixelMode
 import org.lineageos.aperture.models.IslandItem
 import org.lineageos.aperture.models.ManualControlPresets
 import org.lineageos.aperture.models.ManualControls
+import org.lineageos.aperture.models.ManualExposurePolicy
+import org.lineageos.aperture.models.ManualPhotoOwnership
 import org.lineageos.aperture.models.NoiseReductionMode
 import org.lineageos.aperture.models.PhotoCapabilityPolicy
 import org.lineageos.aperture.models.PhotoOutputFormat
@@ -114,6 +116,8 @@ import org.lineageos.aperture.models.TimerMode
 import org.lineageos.aperture.qr.QrImageAnalyzer
 import org.lineageos.aperture.repositories.CameraRepository
 import org.lineageos.aperture.utils.CameraSoundsUtils
+import org.lineageos.aperture.utils.ManualPhotoCaptureHandler
+import org.lineageos.aperture.utils.ManualPhotoRequest
 import org.lineageos.aperture.utils.SlowMotionSession
 import org.lineageos.aperture.utils.StorageUtils
 import java.io.ByteArrayOutputStream
@@ -164,6 +168,16 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
      * CameraX's [LifecycleCameraController].
      */
     val cameraController = LifecycleCameraController(applicationContext)
+
+    /**
+     * Handler that owns the dedicated still-capture session for long manual exposures.
+     */
+    internal var manualPhotoCaptureHandler: ManualPhotoCaptureHandler? = null
+
+    /**
+     * Whether a dedicated manual still session currently owns the camera.
+     */
+    private val manualPhotoOwnership = ManualPhotoOwnership()
 
     private val _slowMotionProfile = MutableStateFlow<SlowMotionProfile?>(null)
     val slowMotionProfile = _slowMotionProfile.asStateFlow()
@@ -1600,7 +1614,8 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
 
     fun takePhoto() {
         if (cameraState.value != CameraState.IDLE ||
-            !_captureRequestReady.value
+            !_captureRequestReady.value ||
+            manualPhotoOwnership.isOwned
         ) {
             return
         }
@@ -1614,6 +1629,28 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
         }
 
         val imageOutputFormat = cameraController.imageOutputFormat
+
+        val photoConfiguration = _cameraConfiguration.value as? CameraConfiguration.Photo
+        val controls = _manualControls.value
+        val requestState = _captureRequestState.value
+        val plan = if (
+            photoConfiguration != null &&
+            photoConfiguration.cameraMode == CameraMode.PRO &&
+            photoConfiguration.extensionMode == ExtensionMode.NONE &&
+            photoConfiguration.photoOutputFormat == PhotoOutputFormat.JPEG &&
+            controls != null &&
+            requestState != null
+        ) {
+            ManualExposurePolicy.resolve(
+                controls,
+                photoConfiguration.camera.previewExposureLimitNs,
+            )
+        } else {
+            null
+        }
+        val stillExposure = plan?.stillExposure
+        val manualSessionCapture =
+            stillExposure != null && imageOutputFormat == ImageCapture.OUTPUT_FORMAT_JPEG
 
         val mimeType = when (imageOutputFormat) {
             ImageCapture.OUTPUT_FORMAT_JPEG,
@@ -1670,7 +1707,7 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
                     }
                 }
 
-                if (imageCount.decrementAndGet() == 0) {
+                if (!manualSessionCapture && imageCount.decrementAndGet() == 0) {
                     cameraState.value = CameraState.IDLE
                 }
 
@@ -1693,13 +1730,14 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
                 emitEvent(Event.PhotoCaptureStatus.Error(exc))
 
                 Log.e(LOG_TAG, "Photo capture failed", exc)
-                cameraState.value = CameraState.IDLE
+                if (!manualSessionCapture) {
+                    cameraState.value = CameraState.IDLE
+                }
             }
         }
 
         when (imageOutputFormat) {
             ImageCapture.OUTPUT_FORMAT_RAW_JPEG -> {
-                // Create output options object which contains raw file + metadata
                 val rawOutputOptions = StorageUtils.getPhotoMediaStoreOutputOptions(
                     applicationContext.contentResolver,
                     ImageCapture.Metadata().apply {
@@ -1722,11 +1760,45 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
                 )
             }
 
-            else -> cameraController.takePicture(
-                outputOptions,
-                ContextCompat.getMainExecutor(applicationContext),
-                onImageSavedCallback,
-            )
+            else -> {
+                if (manualSessionCapture &&
+                    photoConfiguration != null &&
+                    controls != null &&
+                    requestState != null &&
+                    stillExposure != null
+                ) {
+                    val accepted = manualPhotoCaptureHandler?.submit(
+                        ManualPhotoRequest(
+                            bindingRevision = requestState.configurationRevision,
+                            requestRevision = requestState.revision,
+                            configuration = photoConfiguration,
+                            controls = controls,
+                            exposure = stillExposure,
+                            zoomRatio = zoomState.value?.zoomRatio,
+                            rotation = screenRotation.value,
+                            outputOptions = outputOptions,
+                            callback = onImageSavedCallback,
+                        )
+                    ) == true
+                    if (!accepted) {
+                        onImageSavedCallback.onError(
+                            ImageCaptureException(
+                                ImageCapture.ERROR_CAPTURE_FAILED,
+                                "Manual photo session unavailable",
+                                null,
+                            )
+                        )
+                        cameraState.value = CameraState.IDLE
+                    }
+                    return
+                }
+
+                cameraController.takePicture(
+                    outputOptions,
+                    ContextCompat.getMainExecutor(applicationContext),
+                    onImageSavedCallback,
+                )
+            }
         }
     }
 
@@ -2897,15 +2969,73 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
         }
     }
 
+    internal fun beginManualPhotoOwnership(request: ManualPhotoRequest): Boolean {
+        val state = captureRequestSession.requestState ?: return false
+        if (!manualPhotoOwnership.acquire(
+                requestRevision = request.requestRevision,
+                currentRevision = state.revision,
+                requestReady = captureRequestSession.requestReady,
+                bindingMatches = state.configurationRevision == request.bindingRevision,
+                configurationMatches = state.configuration === request.configuration,
+                controlsMatch = state.manualControls == request.controls,
+            )
+        ) {
+            return false
+        }
+        if (!captureRequestSession.endBinding(request.bindingRevision)) {
+            manualPhotoOwnership.release(request.requestRevision)
+            return false
+        }
+        syncCaptureRequestSession()
+        return true
+    }
+
+    internal fun hasManualPhotoOwnership(requestRevision: Long): Boolean =
+        manualPhotoOwnership.owns(requestRevision)
+
+    internal fun manualPhotoOwnershipRevision(): Long? =
+        manualPhotoOwnership.ownedRevision()
+
+    internal fun endManualPhotoOwnership(requestRevision: Long): Boolean {
+        val released = manualPhotoOwnership.release(requestRevision)
+        if (released) {
+            syncCaptureRequestSession()
+        }
+        return released
+    }
+
+    internal fun completeManualPhotoCapture(requestRevision: Long): Boolean {
+        if (!manualPhotoOwnership.owns(requestRevision)) {
+            return false
+        }
+        if (cameraState.value == CameraState.TAKING_PHOTO) {
+            cameraState.value = CameraState.IDLE
+        }
+        return true
+    }
+
+    internal fun onManualPhotoReleaseFailed(requestRevision: Long) {
+        if (manualPhotoOwnership.owns(requestRevision)) {
+            emitEvent(Event.CameraConfigurationError)
+        }
+    }
+
+    internal fun abortUnstartedManualPhotoCapture() {
+        if (!manualPhotoOwnership.isOwned && cameraState.value == CameraState.TAKING_PHOTO) {
+            cameraState.value = CameraState.IDLE
+        }
+    }
+
     fun isCurrentCaptureRequestState(
         bindingRevision: Long,
         state: CaptureRequestSession.State<CameraConfiguration, ManualControls>,
         configuration: CameraConfiguration,
-    ): Boolean = captureRequestSession.isCurrentRequestState(
-        bindingRevision,
-        state,
-        configuration,
-    )
+    ): Boolean = !manualPhotoOwnership.isOwned &&
+            captureRequestSession.isCurrentRequestState(
+                bindingRevision,
+                state,
+                configuration,
+            )
 
     suspend fun <T> runCameraBinding(
         bindingRevision: Long,
@@ -2926,12 +3056,18 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
     }
 
     fun onCaptureRequestApplied(revision: Long) {
+        if (manualPhotoOwnership.isOwned) {
+            return
+        }
         if (captureRequestSession.onRequestApplied(revision)) {
             syncCaptureRequestSession()
         }
     }
 
     fun onCaptureRequestFailed(revision: Long) {
+        if (manualPhotoOwnership.isOwned) {
+            return
+        }
         if (captureRequestSession.onRequestFailed(revision) != null) {
             syncCaptureRequestSession()
         }
