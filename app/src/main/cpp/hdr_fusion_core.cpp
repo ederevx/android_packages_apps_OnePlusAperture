@@ -30,6 +30,13 @@ inline int32_t ClampByte(int32_t value) { return IMin(255, IMax(0, value)); }
 inline int32_t RoundToInt(double value) {
     return static_cast<int32_t>(floor(value + 0.5));
 }
+inline double SmoothStep(double lower, double upper, double value) {
+    if (upper <= lower) {
+        return value >= upper ? 1.0 : 0.0;
+    }
+    const double t = DMax(0.0, DMin(1.0, (value - lower) / (upper - lower)));
+    return t * t * (3.0 - 2.0 * t);
+}
 inline bool IsCancelled(CancelCallback callback, void* context) {
     return callback != nullptr && callback(context);
 }
@@ -561,6 +568,23 @@ FuseStatus EstimateOffsetsInternal(const int32_t* const* frames,
     return FUSE_OK;
 }
 
+struct FusionTuning {
+    double shadowFull = 0.12;
+    double shadowEnd = 0.38;
+    double highlightStart = 0.72;
+    double highlightFull = 0.95;
+    double clipStart = 0.96;
+    double clipEnd = 0.995;
+    double blackStart = 0.015;
+    double blackEnd = 0.06;
+    double maxShadowLift = 0.12;
+    double maxHighlightDrop = 0.18;
+    double shadowStrength = 0.35;
+    double highlightStrength = 0.45;
+    double motionStart = 0.08;
+    double motionEnd = 0.20;
+};
+
 struct FusionRows {
     const int32_t* const* frames;
     const Offset* offsets;
@@ -572,7 +596,147 @@ struct FusionRows {
     int32_t rowCount;
     int32_t partitions;
     int32_t* out;
+    int32_t referenceIndex;
+    int32_t brightIndex;
+    int32_t darkIndex;
+    bool useBright;
+    bool useDark;
+    const double* exposureRatios;
+    const double* linearLut;
+    FusionTuning tuning;
 };
+
+bool ReadAlignedRgb(const FusionRows& rows, int32_t frameIndex,
+                    int32_t x, int32_t y, double* rgb) {
+    const Offset offset = rows.offsets[frameIndex];
+    const int32_t sx = x + offset.x;
+    const int32_t sy = y + offset.y;
+    if (sx < 0 || sx >= rows.width || sy < 0 || sy >= rows.height) {
+        return false;
+    }
+    const uint32_t pixel = static_cast<uint32_t>(
+            rows.frames[frameIndex][sy * rows.width + sx]);
+    rgb[0] = static_cast<double>((pixel >> 16) & 0xFFu) / 255.0;
+    rgb[1] = static_cast<double>((pixel >> 8) & 0xFFu) / 255.0;
+    rgb[2] = static_cast<double>(pixel & 0xFFu) / 255.0;
+    return true;
+}
+
+void ReadReferenceRgb(const FusionRows& rows, int32_t x, int32_t y,
+                      double* rgb) {
+    const uint32_t pixel = static_cast<uint32_t>(
+            rows.reference[y * rows.width + x]);
+    rgb[0] = static_cast<double>((pixel >> 16) & 0xFFu) / 255.0;
+    rgb[1] = static_cast<double>((pixel >> 8) & 0xFFu) / 255.0;
+    rgb[2] = static_cast<double>(pixel & 0xFFu) / 255.0;
+}
+
+double SampleResidual(const FusionRows& rows, int32_t candidateIndex,
+                      int32_t x, int32_t y) {
+    const Offset offset = rows.offsets[candidateIndex];
+    const int32_t sx = x + offset.x;
+    const int32_t sy = y + offset.y;
+    if (sx < 0 || sx >= rows.width || sy < 0 || sy >= rows.height) {
+        return INFINITY;
+    }
+    const uint32_t referencePixel = static_cast<uint32_t>(
+            rows.reference[y * rows.width + x]);
+    const uint32_t candidatePixel = static_cast<uint32_t>(
+            rows.frames[candidateIndex][sy * rows.width + sx]);
+    const int32_t referenceBytes[3] = {
+            static_cast<int32_t>((referencePixel >> 16) & 0xFFu),
+            static_cast<int32_t>((referencePixel >> 8) & 0xFFu),
+            static_cast<int32_t>(referencePixel & 0xFFu),
+    };
+    const int32_t candidateBytes[3] = {
+            static_cast<int32_t>((candidatePixel >> 16) & 0xFFu),
+            static_cast<int32_t>((candidatePixel >> 8) & 0xFFu),
+            static_cast<int32_t>(candidatePixel & 0xFFu),
+    };
+    double ratio = rows.exposureRatios != nullptr
+            ? rows.exposureRatios[candidateIndex]
+            : 1.0;
+    if (!isfinite(ratio) || ratio <= 0.0) {
+        ratio = 1.0;
+    }
+    const FusionTuning& t = rows.tuning;
+    const int32_t clipByte = ClampByte(RoundToInt(t.clipStart * 255.0));
+    const int32_t blackByte = ClampByte(RoundToInt(t.blackEnd * 255.0));
+    const double clipLinear = rows.linearLut[clipByte];
+    const double blackLinear = rows.linearLut[blackByte];
+    double maxDifference = 0.0;
+    int32_t validChannels = 0;
+    for (int32_t channel = 0; channel < 3; ++channel) {
+        const double referenceEncoded =
+                static_cast<double>(referenceBytes[channel]) / 255.0;
+        const double candidateEncoded =
+                static_cast<double>(candidateBytes[channel]) / 255.0;
+        const double referenceLinear = rows.linearLut[referenceBytes[channel]];
+        double normalized = rows.linearLut[candidateBytes[channel]] / ratio;
+        if (normalized > 1.0) {
+            normalized = 1.0;
+        }
+        const bool referenceClipped = referenceEncoded >= t.clipStart;
+        const bool candidateClipped = candidateEncoded >= t.clipStart;
+        if (referenceClipped) {
+            if (ratio < 1.0 - 1e-9) {
+                if (normalized >= clipLinear * 0.85) {
+                    ++validChannels;
+                    continue;
+                }
+            } else if (candidateClipped) {
+                continue;
+            }
+        } else if (candidateClipped) {
+            continue;
+        }
+        if (referenceEncoded <= t.blackEnd &&
+            candidateEncoded <= t.blackEnd &&
+            normalized <= blackLinear) {
+            ++validChannels;
+            continue;
+        }
+        const double difference = fabs(referenceLinear - normalized);
+        if (difference > maxDifference) {
+            maxDifference = difference;
+        }
+        ++validChannels;
+    }
+    return validChannels > 0 ? maxDifference : INFINITY;
+}
+
+double MotionConfidence(const FusionRows& rows, int32_t candidateIndex,
+                        int32_t x, int32_t y) {
+    const double center = SampleResidual(rows, candidateIndex, x, y);
+    if (!isfinite(center)) {
+        return 0.0;
+    }
+    double samples[5];
+    int32_t sampleCount = 0;
+    samples[sampleCount++] = center;
+    const int32_t dx[4] = {-1, 1, 0, 0};
+    const int32_t dy[4] = {0, 0, -1, 1};
+    for (int32_t i = 0; i < 4; ++i) {
+        const double residual = SampleResidual(
+                rows, candidateIndex, x + dx[i], y + dy[i]);
+        if (isfinite(residual)) {
+            samples[sampleCount++] = residual;
+        }
+    }
+    for (int32_t i = 1; i < sampleCount; ++i) {
+        const double value = samples[i];
+        int32_t j = i - 1;
+        while (j >= 0 && samples[j] > value) {
+            samples[j + 1] = samples[j];
+            --j;
+        }
+        samples[j + 1] = value;
+    }
+    const double median = samples[sampleCount / 2];
+    const double residual = DMax(center, median);
+    return 1.0 - SmoothStep(rows.tuning.motionStart,
+                            rows.tuning.motionEnd, residual);
+}
 
 void FuseRowRange(void* raw, int32_t index) {
     FusionRows* rows = static_cast<FusionRows*>(raw);
@@ -581,67 +745,157 @@ void FuseRowRange(void* raw, int32_t index) {
     const int32_t end = rows->firstRow + static_cast<int32_t>(
             static_cast<int64_t>(rows->rowCount) * (index + 1) /
             rows->partitions);
+    const FusionTuning& t = rows->tuning;
     for (int32_t y = begin; y < end; ++y) {
         for (int32_t x = 0; x < rows->width; ++x) {
-            double sumR = 0.0;
-            double sumG = 0.0;
-            double sumB = 0.0;
-            double sumW = 0.0;
-            for (int32_t frameIndex = 0;
-                 frameIndex < rows->frameCount; ++frameIndex) {
-                const Offset offset = rows->offsets[frameIndex];
-                int32_t sx = x + offset.x;
-                if (sx < 0) {
-                    sx = 0;
-                } else if (sx > rows->width - 1) {
-                    sx = rows->width - 1;
-                }
-                int32_t sy = y + offset.y;
-                if (sy < 0) {
-                    sy = 0;
-                } else if (sy > rows->height - 1) {
-                    sy = rows->height - 1;
-                }
-                const uint32_t pixel = static_cast<uint32_t>(
-                        rows->frames[frameIndex][sy * rows->width + sx]);
-                const double r = static_cast<double>(
-                        (pixel >> 16) & 0xFFu) / 255.0;
-                const double g = static_cast<double>(
-                        (pixel >> 8) & 0xFFu) / 255.0;
-                const double b = static_cast<double>(
-                        pixel & 0xFFu) / 255.0;
-                const double luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                const double high = DMax(r, DMax(g, b));
-                const double low = DMin(r, DMin(g, b));
-                const double saturation = high - low;
-                const double wellExposed = DMax(
-                        0.0, 1.0 - fabs(2.0 * luma - 1.0));
-                const double weight =
-                        (wellExposed * wellExposed + 0.001) *
-                        (0.1 + saturation);
-                sumR += weight * r;
-                sumG += weight * g;
-                sumB += weight * b;
-                sumW += weight;
-            }
             const int32_t indexOut = y * rows->width + x;
-            if (sumW <= 0.0) {
-                rows->out[indexOut] = static_cast<int32_t>(
-                        static_cast<uint32_t>(rows->reference[indexOut]) |
-                        0xFF000000u);
-            } else {
-                const int32_t r = ClampByte(RoundToInt(
-                        sumR / sumW * 255.0));
-                const int32_t g = ClampByte(RoundToInt(
-                        sumG / sumW * 255.0));
-                const int32_t b = ClampByte(RoundToInt(
-                        sumB / sumW * 255.0));
-                rows->out[indexOut] = static_cast<int32_t>(
-                        0xFF000000u |
-                        (static_cast<uint32_t>(r) << 16) |
-                        (static_cast<uint32_t>(g) << 8) |
-                        static_cast<uint32_t>(b));
+            const int32_t referencePixel = rows->reference[indexOut];
+            double referenceRgb[3];
+            ReadReferenceRgb(*rows, x, y, referenceRgb);
+            const double r0 = referenceRgb[0];
+            const double g0 = referenceRgb[1];
+            const double b0 = referenceRgb[2];
+            const double y0 =
+                    0.2126 * r0 + 0.7152 * g0 + 0.0722 * b0;
+            const double peak0 = DMax(r0, DMax(g0, b0));
+            double shadow = 1.0 -
+                    SmoothStep(t.shadowFull, t.shadowEnd, y0);
+            const double highlight = DMax(
+                    SmoothStep(t.highlightStart, t.highlightFull, y0),
+                    SmoothStep(t.clipStart, t.clipEnd, peak0));
+            if (highlight > 0.0) {
+                shadow = 0.0;
             }
+            if (shadow == 0.0 && highlight == 0.0) {
+                rows->out[indexOut] = referencePixel;
+                continue;
+            }
+            bool haveBright = false;
+            double brightRgb[3] = {0.0, 0.0, 0.0};
+            double yBright = y0;
+            double peakBright = peak0;
+            double brightWeight = 0.0;
+            if (rows->useBright && shadow > 0.0 &&
+                ReadAlignedRgb(*rows, rows->brightIndex, x, y, brightRgb)) {
+                haveBright = true;
+                yBright = 0.2126 * brightRgb[0] +
+                        0.7152 * brightRgb[1] +
+                        0.0722 * brightRgb[2];
+                peakBright = DMax(brightRgb[0],
+                                  DMax(brightRgb[1], brightRgb[2]));
+                const double reliability = 1.0 - SmoothStep(
+                        t.clipStart, t.clipEnd, peakBright);
+                if (yBright > y0 + 1e-9 && reliability > 0.0) {
+                    const double confidence = MotionConfidence(
+                            *rows, rows->brightIndex, x, y);
+                    brightWeight = reliability * confidence;
+                }
+            }
+            bool haveDark = false;
+            double darkRgb[3] = {0.0, 0.0, 0.0};
+            double yDark = y0;
+            double peakDark = peak0;
+            double darkWeight = 0.0;
+            if (rows->useDark && highlight > 0.0 &&
+                ReadAlignedRgb(*rows, rows->darkIndex, x, y, darkRgb)) {
+                haveDark = true;
+                yDark = 0.2126 * darkRgb[0] +
+                        0.7152 * darkRgb[1] +
+                        0.0722 * darkRgb[2];
+                peakDark = DMax(darkRgb[0],
+                                DMax(darkRgb[1], darkRgb[2]));
+                const double reliability = SmoothStep(
+                        t.blackStart, t.blackEnd, yDark) *
+                        (1.0 - SmoothStep(
+                                t.clipStart, t.clipEnd, peakDark));
+                if (reliability > 0.0) {
+                    const double confidence = MotionConfidence(
+                            *rows, rows->darkIndex, x, y);
+                    darkWeight = reliability * confidence;
+                }
+            }
+            double targetY = y0;
+            if (shadow > 0.0 && haveBright && brightWeight > 0.0 &&
+                yBright > y0 + 1e-9) {
+                const double lift = shadow * brightWeight * DMin(
+                        t.maxShadowLift,
+                        t.shadowStrength * DMax(0.0, yBright - y0));
+                targetY = DMin(1.0, targetY + lift);
+            }
+            if (highlight > 0.0 && haveDark && darkWeight > 0.0 &&
+                yDark < y0 - 1e-9) {
+                const double drop = highlight * darkWeight * DMin(
+                        t.maxHighlightDrop,
+                        t.highlightStrength * DMax(0.0, y0 - yDark));
+                targetY = DMax(0.0, targetY - drop);
+            }
+            double outR = r0;
+            double outG = g0;
+            double outB = b0;
+            double alpha = 0.0;
+            int32_t candidate = -1;
+            if (targetY > y0 + 1e-9 && haveBright &&
+                yBright > y0 + 1e-9) {
+                alpha = DMax(0.0, DMin(1.0,
+                        (targetY - y0) / (yBright - y0)));
+                candidate = 0;
+            } else if (targetY < y0 - 1e-9 && haveDark &&
+                       yDark < y0 - 1e-9) {
+                alpha = DMax(0.0, DMin(1.0,
+                        (targetY - y0) / (yDark - y0)));
+                candidate = 1;
+            }
+            if (candidate == 0 && alpha > 0.0) {
+                outR = r0 + alpha * (brightRgb[0] - r0);
+                outG = g0 + alpha * (brightRgb[1] - g0);
+                outB = b0 + alpha * (brightRgb[2] - b0);
+            } else if (candidate == 1 && alpha > 0.0) {
+                outR = r0 + alpha * (darkRgb[0] - r0);
+                outG = g0 + alpha * (darkRgb[1] - g0);
+                outB = b0 + alpha * (darkRgb[2] - b0);
+            }
+            if (highlight > 0.0 && haveDark && darkWeight > 0.0 &&
+                peak0 > peakDark + 1e-6) {
+                const double targetPeak = DMax(
+                        peak0 - t.maxHighlightDrop, peakDark);
+                if (targetPeak < peak0) {
+                    double peakAlpha = (peak0 - targetPeak) /
+                            (peak0 - peakDark);
+                    peakAlpha = DMin(1.0, DMax(0.0, DMin(
+                            peakAlpha, highlight * darkWeight)));
+                    const double referenceChannels[3] = {r0, g0, b0};
+                    const double darkChannels[3] = {
+                            darkRgb[0], darkRgb[1], darkRgb[2],
+                    };
+                    double outChannels[3] = {outR, outG, outB};
+                    for (int32_t channel = 0; channel < 3; ++channel) {
+                        if (referenceChannels[channel] >= t.clipStart &&
+                            darkChannels[channel] < outChannels[channel]) {
+                            const double blended = referenceChannels[channel] +
+                                    peakAlpha * (darkChannels[channel] -
+                                                 referenceChannels[channel]);
+                            if (blended < outChannels[channel]) {
+                                outChannels[channel] = blended;
+                            }
+                        }
+                    }
+                    outR = outChannels[0];
+                    outG = outChannels[1];
+                    outB = outChannels[2];
+                }
+            }
+            if (outR == r0 && outG == g0 && outB == b0) {
+                rows->out[indexOut] = referencePixel;
+                continue;
+            }
+            const int32_t r = ClampByte(RoundToInt(outR * 255.0));
+            const int32_t g = ClampByte(RoundToInt(outG * 255.0));
+            const int32_t b = ClampByte(RoundToInt(outB * 255.0));
+            rows->out[indexOut] = static_cast<int32_t>(
+                    0xFF000000u |
+                    (static_cast<uint32_t>(r) << 16) |
+                    (static_cast<uint32_t>(g) << 8) |
+                    static_cast<uint32_t>(b));
         }
     }
 }
@@ -772,6 +1026,39 @@ FuseStatus FuseWithOptions(const int32_t* const* frames, int32_t frameCount,
 #ifdef APERTURE_HDR_TEST_HOOKS
     const uint64_t fusionStart = MonotonicNs();
 #endif
+    double linearLut[256];
+    for (int32_t value = 0; value < 256; ++value) {
+        const double encoded = static_cast<double>(value) / 255.0;
+        linearLut[value] = encoded <= 0.04045
+                ? encoded / 12.92
+                : pow((encoded + 0.055) / 1.055, 2.4);
+    }
+    int32_t brightIndex = referenceIndex;
+    int32_t darkIndex = referenceIndex;
+    bool useBright = false;
+    bool useDark = false;
+    if (options.exposureRatios != nullptr) {
+        for (int32_t i = 0; i < frameCount; ++i) {
+            if (options.exposureRatios[i] <
+                options.exposureRatios[darkIndex]) {
+                darkIndex = i;
+            }
+            if (options.exposureRatios[i] >
+                options.exposureRatios[brightIndex]) {
+                brightIndex = i;
+            }
+        }
+        const double referenceRatio = options.exposureRatios[referenceIndex];
+        useDark = darkIndex != referenceIndex &&
+                options.exposureRatios[darkIndex] < referenceRatio - 1e-9;
+        useBright = brightIndex != referenceIndex &&
+                options.exposureRatios[brightIndex] > referenceRatio + 1e-9;
+    } else if (frameCount > 1) {
+        darkIndex = 0;
+        brightIndex = frameCount - 1;
+        useDark = darkIndex != referenceIndex;
+        useBright = brightIndex != referenceIndex;
+    }
     const int32_t participants = workers.Count();
     for (int32_t first = 0; first < height; ) {
         if (IsCancelled(isCancelled, cancelContext)) {
@@ -795,6 +1082,14 @@ FuseStatus FuseWithOptions(const int32_t* const* frames, int32_t frameCount,
                 batch,
                 partitions,
                 out,
+                referenceIndex,
+                brightIndex,
+                darkIndex,
+                useBright,
+                useDark,
+                options.exposureRatios,
+                linearLut,
+                FusionTuning{},
         };
         workers.Run(partitions, &FuseRowRange, &rows);
         first += batch;

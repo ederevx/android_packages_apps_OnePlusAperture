@@ -6,6 +6,7 @@
 #include "hdr_fusion_core.h"
 #include "hdr_fusion_workers.h"
 
+#include <math.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -20,6 +21,7 @@
 namespace {
 
 int gFailures = 0;
+constexpr uint64_t kExpectedGoldenFuseHash = 0x2ed3c36213a8e924ULL;
 
 #define CHECK(condition)                                                   \
     do {                                                                   \
@@ -126,6 +128,76 @@ uint64_t Fnv1a64(const std::vector<int32_t>& pixels) {
     }
     return hash;
 }
+
+int32_t GrayPixel(int value) {
+    if (value < 0) value = 0;
+    if (value > 255) value = 255;
+    return static_cast<int32_t>(
+            0xFF000000u |
+            (static_cast<uint32_t>(value) << 16) |
+            (static_cast<uint32_t>(value) << 8) |
+            static_cast<uint32_t>(value));
+}
+
+double SrgbToLinear(double encoded) {
+    return encoded <= 0.04045
+            ? encoded / 12.92
+            : pow((encoded + 0.055) / 1.055, 2.4);
+}
+
+double LinearToSrgb(double linear) {
+    if (linear <= 0.0) return 0.0;
+    if (linear >= 1.0) return 1.0;
+    return linear <= 0.0031308
+            ? 12.92 * linear
+            : 1.055 * pow(linear, 1.0 / 2.4) - 0.055;
+}
+
+std::vector<int32_t> GrayFrame(int width, int height, int encoded) {
+    return std::vector<int32_t>(
+            static_cast<size_t>(width) * height, GrayPixel(encoded));
+}
+
+std::vector<int32_t> ApplyExposureRatio(
+        const std::vector<int32_t>& reference, double ratio) {
+    std::vector<int32_t> frame(reference.size());
+    for (size_t i = 0; i < reference.size(); ++i) {
+        const uint32_t pixel = static_cast<uint32_t>(reference[i]);
+        const double channels[3] = {
+                static_cast<double>((pixel >> 16) & 0xFFu) / 255.0,
+                static_cast<double>((pixel >> 8) & 0xFFu) / 255.0,
+                static_cast<double>(pixel & 0xFFu) / 255.0,
+        };
+        int values[3];
+        for (int channel = 0; channel < 3; ++channel) {
+            const double linear = SrgbToLinear(channels[channel]) * ratio;
+            const double encoded = LinearToSrgb(linear);
+            int value = static_cast<int>(floor(encoded * 255.0 + 0.5));
+            if (value < 0) value = 0;
+            if (value > 255) value = 255;
+            values[channel] = value;
+        }
+        frame[i] = static_cast<int32_t>(
+                0xFF000000u |
+                (static_cast<uint32_t>(values[0]) << 16) |
+                (static_cast<uint32_t>(values[1]) << 8) |
+                static_cast<uint32_t>(values[2]));
+    }
+    return frame;
+}
+
+struct RatioOptions {
+    std::vector<double> ratios;
+    aperture_hdr::ExecutionOptions options;
+
+    RatioOptions(int referenceIndex,
+                 std::initializer_list<double> values)
+            : ratios(values) {
+        options.referenceIndex = referenceIndex;
+        options.exposureRatios = ratios.data();
+        options.exposureRatioCount = static_cast<int32_t>(ratios.size());
+    }
+};
 
 struct CancelCounter {
     int calls = 0;
@@ -342,11 +414,12 @@ void GoldenFuseHash64x48() {
     CHECK(offsets[2].x == 0 && offsets[2].y == 0);
 
     const uint64_t hash = Fnv1a64(out);
-    if (hash != 0x66bf25256791f873ULL) {
-        fprintf(stderr, "golden hash got 0x%016llx expected 0x66bf25256791f873\n",
-                static_cast<unsigned long long>(hash));
+    if (hash != kExpectedGoldenFuseHash) {
+        fprintf(stderr, "golden hash got 0x%016llx expected 0x%016llx\n",
+                static_cast<unsigned long long>(hash),
+                static_cast<unsigned long long>(kExpectedGoldenFuseHash));
     }
-    CHECK(hash == 0x66bf25256791f873ULL);
+    CHECK(hash == kExpectedGoldenFuseHash);
 }
 
 void FourFramesFuse() {
@@ -481,6 +554,278 @@ void InvalidExposureMetadataIsRejected() {
     CHECK(aperture_hdr::FuseWithOptions(
                   frames, 2, 1, 1, out, nullptr, nullptr,
                   validOptions) == aperture_hdr::FUSE_OK);
+}
+
+int GrayByte(int32_t pixel) {
+    return static_cast<int>((static_cast<uint32_t>(pixel) >> 16) & 0xFFu);
+}
+
+void FuseUniformBracket(const std::vector<int32_t>& dark,
+                        const std::vector<int32_t>& base,
+                        const std::vector<int32_t>& bright,
+                        int width, int height, int referenceIndex,
+                        std::initializer_list<double> ratios,
+                        std::vector<int32_t>* out) {
+    const int32_t* frames[] = {dark.data(), base.data(), bright.data()};
+    RatioOptions options(referenceIndex, ratios);
+    out->assign(static_cast<size_t>(width) * height, 0);
+    CHECK(aperture_hdr::FuseWithOptions(
+                  frames, 3, width, height, out->data(),
+                  nullptr, nullptr, options.options) ==
+          aperture_hdr::FUSE_OK);
+}
+
+void TwoFrameBrightCompanionKeepsBaseReference() {
+    constexpr int kWidth = 32;
+    constexpr int kHeight = 24;
+    const std::vector<int32_t> base = GrayFrame(kWidth, kHeight, 64);
+    const std::vector<int32_t> bright = ApplyExposureRatio(base, 4.0);
+    const int32_t* frames[] = {base.data(), bright.data()};
+    RatioOptions options(0, {1.0, 4.0});
+    std::vector<int32_t> out(static_cast<size_t>(kWidth) * kHeight);
+    CHECK(aperture_hdr::FuseWithOptions(
+                  frames, 2, kWidth, kHeight, out.data(),
+                  nullptr, nullptr, options.options) ==
+          aperture_hdr::FUSE_OK);
+    const int baseByte = GrayByte(base[0]);
+    const int outByte = GrayByte(out[0]);
+    CHECK(outByte > baseByte + 1);
+    CHECK(outByte <= baseByte + 31);
+}
+
+void TwoFrameDarkCompanionKeepsBaseReference() {
+    constexpr int kWidth = 32;
+    constexpr int kHeight = 24;
+    const std::vector<int32_t> base = GrayFrame(kWidth, kHeight, 217);
+    const std::vector<int32_t> dark = ApplyExposureRatio(base, 0.25);
+    const int32_t* frames[] = {dark.data(), base.data()};
+    RatioOptions options(1, {0.25, 1.0});
+    std::vector<int32_t> out(static_cast<size_t>(kWidth) * kHeight);
+    CHECK(aperture_hdr::FuseWithOptions(
+                  frames, 2, kWidth, kHeight, out.data(),
+                  nullptr, nullptr, options.options) ==
+          aperture_hdr::FUSE_OK);
+    const int baseByte = GrayByte(base[0]);
+    const int outByte = GrayByte(out[0]);
+    CHECK(outByte < baseByte - 1);
+    CHECK(outByte >= baseByte - 46);
+}
+
+void MidtonesRemainAtReference() {
+    constexpr int kWidth = 16;
+    constexpr int kHeight = 16;
+    for (int value : {102, 128, 178}) {
+        const std::vector<int32_t> base = GrayFrame(kWidth, kHeight, value);
+        const std::vector<int32_t> dark = ApplyExposureRatio(base, 0.25);
+        const std::vector<int32_t> bright = ApplyExposureRatio(base, 4.0);
+        std::vector<int32_t> out;
+        FuseUniformBracket(dark, base, bright, kWidth, kHeight, 1,
+                           {0.25, 1.0, 4.0}, &out);
+        for (int32_t pixel : out) {
+            CHECK(pixel == base[0]);
+        }
+    }
+}
+
+void OverexposedMidtonesPreserveBase() {
+    constexpr int kWidth = 16;
+    constexpr int kHeight = 16;
+    const std::vector<int32_t> dark = GrayFrame(kWidth, kHeight, 51);
+    const std::vector<int32_t> base = GrayFrame(kWidth, kHeight, 102);
+    const std::vector<int32_t> bright = GrayFrame(kWidth, kHeight, 204);
+    std::vector<int32_t> out;
+    FuseUniformBracket(dark, base, bright, kWidth, kHeight, 1,
+                       {0.25, 1.0, 4.0}, &out);
+    for (int32_t pixel : out) {
+        CHECK(GrayByte(pixel) == 102);
+    }
+}
+
+void BrightCompanionCannotLiftHighlights() {
+    constexpr int kWidth = 16;
+    constexpr int kHeight = 16;
+    const std::vector<int32_t> base = GrayFrame(kWidth, kHeight, 190);
+    const std::vector<int32_t> bright = ApplyExposureRatio(base, 1.5);
+    const int32_t* frames[] = {base.data(), bright.data()};
+    RatioOptions options(0, {1.0, 1.5});
+    std::vector<int32_t> out(static_cast<size_t>(kWidth) * kHeight);
+    CHECK(aperture_hdr::FuseWithOptions(
+                  frames, 2, kWidth, kHeight, out.data(),
+                  nullptr, nullptr, options.options) ==
+          aperture_hdr::FUSE_OK);
+    for (int32_t pixel : out) {
+        CHECK(GrayByte(pixel) <= GrayByte(base[0]));
+    }
+}
+
+void ShadowRecoveryIsBounded() {
+    constexpr int kWidth = 16;
+    constexpr int kHeight = 16;
+    const std::vector<int32_t> base = GrayFrame(kWidth, kHeight, 26);
+    const std::vector<int32_t> dark = ApplyExposureRatio(base, 0.25);
+    const std::vector<int32_t> bright = ApplyExposureRatio(base, 4.0);
+    std::vector<int32_t> out;
+    FuseUniformBracket(dark, base, bright, kWidth, kHeight, 1,
+                       {0.25, 1.0, 4.0}, &out);
+    const int baseByte = GrayByte(base[0]);
+    const int outByte = GrayByte(out[0]);
+    CHECK(outByte >= baseByte + 2);
+    CHECK(outByte <= baseByte + 31);
+}
+
+void HighlightRecoveryIsBounded() {
+    constexpr int kWidth = 16;
+    constexpr int kHeight = 16;
+    const std::vector<int32_t> base = GrayFrame(kWidth, kHeight, 217);
+    const std::vector<int32_t> dark = ApplyExposureRatio(base, 0.25);
+    const std::vector<int32_t> bright = ApplyExposureRatio(base, 4.0);
+    std::vector<int32_t> out;
+    FuseUniformBracket(dark, base, bright, kWidth, kHeight, 1,
+                       {0.25, 1.0, 4.0}, &out);
+    const int baseByte = GrayByte(base[0]);
+    const int outByte = GrayByte(out[0]);
+    CHECK(outByte <= baseByte - 2);
+    CHECK(outByte >= baseByte - 46);
+}
+
+void ClippedCompanionContributesNothing() {
+    constexpr int kWidth = 16;
+    constexpr int kHeight = 16;
+    const std::vector<int32_t> base = GrayFrame(kWidth, kHeight, 64);
+    const std::vector<int32_t> bright = GrayFrame(kWidth, kHeight, 255);
+    const int32_t* frames[] = {base.data(), bright.data()};
+    RatioOptions options(0, {1.0, 4.0});
+    std::vector<int32_t> out(static_cast<size_t>(kWidth) * kHeight);
+    CHECK(aperture_hdr::FuseWithOptions(
+                  frames, 2, kWidth, kHeight, out.data(),
+                  nullptr, nullptr, options.options) ==
+          aperture_hdr::FUSE_OK);
+    for (int32_t pixel : out) {
+        CHECK(pixel == base[0]);
+    }
+}
+
+void AllClippedPreservesReference() {
+    constexpr int kWidth = 16;
+    constexpr int kHeight = 16;
+    const std::vector<int32_t> white = GrayFrame(kWidth, kHeight, 255);
+    std::vector<int32_t> out;
+    FuseUniformBracket(white, white, white, kWidth, kHeight, 1,
+                       {0.25, 1.0, 4.0}, &out);
+    for (int32_t pixel : out) {
+        CHECK(pixel == white[0]);
+    }
+}
+
+void SingleChannelClippingIsProtected() {
+    constexpr int kWidth = 16;
+    constexpr int kHeight = 16;
+    const int32_t colors[3] = {
+            static_cast<int32_t>(0xFFFF0000u),
+            static_cast<int32_t>(0xFF00FF00u),
+            static_cast<int32_t>(0xFF0000FFu),
+    };
+    for (int32_t color : colors) {
+        std::vector<int32_t> base(static_cast<size_t>(kWidth) * kHeight,
+                                  color);
+        const std::vector<int32_t> dark = ApplyExposureRatio(base, 0.25);
+        const std::vector<int32_t> bright = ApplyExposureRatio(base, 4.0);
+        std::vector<int32_t> out;
+        FuseUniformBracket(dark, base, bright, kWidth, kHeight, 1,
+                           {0.25, 1.0, 4.0}, &out);
+        const uint32_t ref = static_cast<uint32_t>(color);
+        const uint32_t result = static_cast<uint32_t>(out[0]);
+        for (int shift : {16, 8, 0}) {
+            const uint32_t refChannel = (ref >> shift) & 0xFFu;
+            const uint32_t outChannel = (result >> shift) & 0xFFu;
+            CHECK(outChannel <= refChannel);
+            CHECK(outChannel < 255u || refChannel < 255u);
+        }
+    }
+}
+
+void MovingPatchFallsBackToReference() {
+    constexpr int kWidth = 32;
+    constexpr int kHeight = 32;
+    const std::vector<int32_t> base = GrayFrame(kWidth, kHeight, 64);
+    std::vector<int32_t> bright = ApplyExposureRatio(base, 4.0);
+    for (int y = 12; y < 20; ++y) {
+        for (int x = 12; x < 20; ++x) {
+            bright[static_cast<size_t>(y) * kWidth + x] =
+                    GrayPixel(255);
+        }
+    }
+    const int32_t* frames[] = {base.data(), bright.data()};
+    RatioOptions options(0, {1.0, 4.0});
+    std::vector<int32_t> out(static_cast<size_t>(kWidth) * kHeight);
+    CHECK(aperture_hdr::FuseWithOptions(
+                  frames, 2, kWidth, kHeight, out.data(),
+                  nullptr, nullptr, options.options) ==
+          aperture_hdr::FUSE_OK);
+    const int center = GrayByte(out[16 * kWidth + 16]);
+    CHECK(center >= 63 && center <= 65);
+    const int outside = GrayByte(out[4 * kWidth + 4]);
+    CHECK(outside > 64);
+}
+
+void StaticExposureDifferenceIsNotMotion() {
+    constexpr int kWidth = 32;
+    constexpr int kHeight = 24;
+    const std::vector<int32_t> base = GrayFrame(kWidth, kHeight, 64);
+    const std::vector<int32_t> bright = ApplyExposureRatio(base, 4.0);
+    const int32_t* frames[] = {base.data(), bright.data()};
+    RatioOptions options(0, {1.0, 4.0});
+    std::vector<int32_t> out(static_cast<size_t>(kWidth) * kHeight);
+    CHECK(aperture_hdr::FuseWithOptions(
+                  frames, 2, kWidth, kHeight, out.data(),
+                  nullptr, nullptr, options.options) ==
+          aperture_hdr::FUSE_OK);
+    CHECK(GrayByte(out[0]) > GrayByte(base[0]));
+}
+
+void ShiftedBordersUseReference() {
+    constexpr int kWidth = 64;
+    constexpr int kHeight = 48;
+    const std::vector<int32_t> reference =
+            TexturedReference(kWidth, kHeight);
+    const std::vector<int32_t> shifted =
+            ShiftedFrame(reference, kWidth, kHeight, 2, 1);
+    const int32_t* frames[] = {shifted.data(), reference.data()};
+    RatioOptions options(1, {0.5, 1.0});
+    std::vector<int32_t> out(static_cast<size_t>(kWidth) * kHeight);
+    CHECK(aperture_hdr::FuseWithOptions(
+                  frames, 2, kWidth, kHeight, out.data(),
+                  nullptr, nullptr, options.options) ==
+          aperture_hdr::FUSE_OK);
+    CHECK(out[0] == reference[0]);
+    CHECK(GrayByte(out[1]) == GrayByte(reference[1]));
+}
+
+void ParallelToneRecoveryMatchesSerial() {
+    constexpr int kWidth = 32;
+    constexpr int kHeight = 24;
+    const std::vector<int32_t> base = GrayFrame(kWidth, kHeight, 64);
+    const std::vector<int32_t> dark = ApplyExposureRatio(base, 0.25);
+    const std::vector<int32_t> bright = ApplyExposureRatio(base, 4.0);
+    const int32_t* frames[] = {dark.data(), base.data(), bright.data()};
+    RatioOptions ratioOptions(1, {0.25, 1.0, 4.0});
+    std::vector<int32_t> serial(static_cast<size_t>(kWidth) * kHeight);
+    aperture_hdr::ExecutionOptions serialOptions = ratioOptions.options;
+    serialOptions.workerLimit = 1;
+    CHECK(aperture_hdr::FuseWithOptions(
+                  frames, 3, kWidth, kHeight, serial.data(),
+                  nullptr, nullptr, serialOptions) ==
+          aperture_hdr::FUSE_OK);
+    for (int32_t limit : {2, 0}) {
+        aperture_hdr::ExecutionOptions options = ratioOptions.options;
+        options.workerLimit = limit;
+        std::vector<int32_t> parallel(static_cast<size_t>(kWidth) * kHeight);
+        CHECK(aperture_hdr::FuseWithOptions(
+                      frames, 3, kWidth, kHeight, parallel.data(),
+                      nullptr, nullptr, options) ==
+              aperture_hdr::FUSE_OK);
+        CHECK(parallel == serial);
+    }
 }
 
 void CancellationCallbackInvokedAndNotCancelled() {
@@ -638,7 +983,7 @@ void ParallelGoldenHashIsStable() {
         CHECK(aperture_hdr::FuseWithOptions(
                       frames, 3, kWidth, kHeight, out.data(),
                       nullptr, nullptr, options) == aperture_hdr::FUSE_OK);
-        CHECK(Fnv1a64(out) == 0x66bf25256791f873ULL);
+        CHECK(Fnv1a64(out) == kExpectedGoldenFuseHash);
     }
 }
 
@@ -1201,6 +1546,29 @@ int main(int argc, char** argv) {
          ExplicitReferenceSelectsRequestedFrame},
         {"invalidExposureMetadataIsRejected",
          InvalidExposureMetadataIsRejected},
+        {"twoFrameBrightCompanionKeepsBaseReference",
+         TwoFrameBrightCompanionKeepsBaseReference},
+        {"twoFrameDarkCompanionKeepsBaseReference",
+         TwoFrameDarkCompanionKeepsBaseReference},
+        {"midtonesRemainAtReference", MidtonesRemainAtReference},
+        {"overexposedMidtonesPreserveBase",
+         OverexposedMidtonesPreserveBase},
+        {"brightCompanionCannotLiftHighlights",
+         BrightCompanionCannotLiftHighlights},
+        {"shadowRecoveryIsBounded", ShadowRecoveryIsBounded},
+        {"highlightRecoveryIsBounded", HighlightRecoveryIsBounded},
+        {"clippedCompanionContributesNothing",
+         ClippedCompanionContributesNothing},
+        {"allClippedPreservesReference", AllClippedPreservesReference},
+        {"singleChannelClippingIsProtected",
+         SingleChannelClippingIsProtected},
+        {"movingPatchFallsBackToReference",
+         MovingPatchFallsBackToReference},
+        {"staticExposureDifferenceIsNotMotion",
+         StaticExposureDifferenceIsNotMotion},
+        {"shiftedBordersUseReference", ShiftedBordersUseReference},
+        {"parallelToneRecoveryMatchesSerial",
+         ParallelToneRecoveryMatchesSerial},
         {"cancellationCallbackInvokedAndNotCancelled",
          CancellationCallbackInvokedAndNotCancelled},
         {"serialAndParallelFusionAreIdentical",
