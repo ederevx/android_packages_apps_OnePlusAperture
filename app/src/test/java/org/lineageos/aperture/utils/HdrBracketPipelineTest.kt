@@ -350,4 +350,83 @@ class HdrBracketPipelineTest {
         )
         assertEquals(3, releasesAfter.get())
     }
+
+    @Test
+    fun collectBurstDeliversOrderedFramesAndReleasesBeforeFinalDecode() = runBlocking {
+        val order = mutableListOf<String>()
+        val releases = AtomicInteger()
+        val frames = HdrBracketPipeline.collectBurst<Int>(
+            count = 3,
+            awaitFrame = { index ->
+                order.add("acquire$index")
+                HdrBurstCollector.Frame(
+                    HdrBurstCollector.Result(
+                        index = index,
+                        timestampNs = 100L + index,
+                        exposureTimeNs = 10_000_000L,
+                        sensitivity = 100,
+                    ),
+                    byteArrayOf(index.toByte()),
+                )
+            },
+            decode = { index, _, _ ->
+                order.add("decode$index")
+                index
+            },
+            onAcquisitionComplete = {
+                order.add("release")
+                releases.incrementAndGet()
+            },
+        )
+        assertEquals(listOf(0, 1, 2), frames)
+        assertEquals(1, releases.get())
+        assertTrue(order.indexOf("release") < order.indexOf("decode2"))
+        assertTrue(order.indexOf("acquire2") < order.indexOf("decode2"))
+    }
+
+    @Test
+    fun collectBurstUsesOneDecoderAtATime() = runBlocking {
+        val active = AtomicInteger()
+        val maximum = AtomicInteger()
+        val frames = HdrBracketPipeline.collectBurst<Int>(
+            count = 3,
+            awaitFrame = { index ->
+                HdrBurstCollector.Frame(
+                    HdrBurstCollector.Result(
+                        index = index,
+                        timestampNs = 100L + index,
+                        exposureTimeNs = 10_000_000L,
+                        sensitivity = 100,
+                    ),
+                    byteArrayOf(index.toByte()),
+                )
+            },
+            decode = { index, _, _ ->
+                val current = active.incrementAndGet()
+                maximum.accumulateAndGet(current) { previous, candidate ->
+                    maxOf(previous, candidate)
+                }
+                active.decrementAndGet()
+                index
+            },
+            onAcquisitionComplete = {},
+            dispatcher = Dispatchers.Default,
+        )
+        assertEquals(listOf(0, 1, 2), frames)
+        assertEquals(1, maximum.get())
+    }
+
+    @Test
+    fun collectBurstRejectsUnsupportedFrameCount() = runBlocking {
+        try {
+            HdrBracketPipeline.collectBurst<Int>(
+                count = 1,
+                awaitFrame = { error("unused") },
+                decode = { _, _, _ -> 0 },
+                onAcquisitionComplete = {},
+            )
+            fail("Expected unsupported frame count")
+        } catch (_: IllegalArgumentException) {
+        }
+    }
 }
