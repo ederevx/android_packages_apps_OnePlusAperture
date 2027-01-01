@@ -150,6 +150,14 @@ class PreferencesRepository(
     ).asPreferenceHolder()
 
     /**
+     * Whether application-owned HDR exposure fusion is used for photos.
+     */
+    val usePhotoHdr = primitivePreference(
+        key = "use_photo_hdr",
+        defaultValue = false,
+    ).asPreferenceHolder()
+
+    /**
      * Enable RAW image capture.
      */
     val enableRawImageCapture = primitivePreference(

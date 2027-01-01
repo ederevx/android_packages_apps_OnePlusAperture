@@ -84,6 +84,7 @@ sealed interface CameraConfiguration {
         val photoAspectRatio: Int,
         val enableHighResolution: Boolean,
         val photoOutputFormat: PhotoOutputFormat,
+        val hdrFusion: Boolean = false,
     ) : CameraConfiguration {
         init {
             require(cameraMode.isPhoto)

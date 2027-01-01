@@ -23,6 +23,7 @@ enum class ModeChrome(val inOptionsPalette: Boolean) {
     ASPECT_RATIO_BUTTON(true),
     EFFECT_BUTTON(true),
     PHOTO_ULTRA_HDR_BUTTON(true),
+    PHOTO_HDR_BUTTON(true),
     VIDEO_QUALITY_BUTTON(true),
     VIDEO_FRAME_RATE_BUTTON(true),
     VIDEO_DYNAMIC_RANGE_BUTTON(true),
@@ -50,6 +51,7 @@ enum class ModeChrome(val inOptionsPalette: Boolean) {
                 if (mode == CameraMode.PHOTO) {
                     add(EFFECT_BUTTON)
                     add(PHOTO_ULTRA_HDR_BUTTON)
+                    add(PHOTO_HDR_BUTTON)
                 }
                 if (spec.showVideoControls) {
                     add(VIDEO_QUALITY_BUTTON)
