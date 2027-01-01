@@ -9,7 +9,6 @@ package {
 
 android_app {
     name: "Aperture",
-    stem: "OnePlusAperture",
 
     srcs: ["src/main/java/**/*.kt"],
     resource_dirs: ["src/main/res"],
