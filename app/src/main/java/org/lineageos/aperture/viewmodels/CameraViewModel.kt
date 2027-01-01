@@ -119,6 +119,7 @@ import org.lineageos.aperture.models.VideoDynamicRange
 import org.lineageos.aperture.qr.QrImageAnalyzer
 import org.lineageos.aperture.repositories.CameraRepository
 import org.lineageos.aperture.utils.CameraSoundsUtils
+import org.lineageos.aperture.utils.HdrFusion
 import org.lineageos.aperture.utils.HdrPhotoCaptureHandler
 import org.lineageos.aperture.utils.HdrPhotoRequest
 import org.lineageos.aperture.utils.ManualPhotoCaptureHandler
@@ -3322,11 +3323,13 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
         }
     }
 
-    fun onCaptureRequestFailed(revision: Long) {
+    fun onCaptureRequestFailed(
+        revision: Long,
+    ): CaptureRequestSession.FailureKind? {
         if (manualPhotoOwnership.isOwned || hdrPhotoOwnership.isOwned) {
-            return
+            return null
         }
-        if (captureRequestSession.onRequestFailed(revision) != null) {
+        return captureRequestSession.onRequestFailed(revision)?.also {
             syncCaptureRequestSession()
         }
     }
@@ -3616,6 +3619,7 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
                     HdrFusionPolicy.Inputs(
                         cameraMode = cameraMode,
                         facing = camera.cameraFacing,
+                        nativeAvailable = HdrFusion.isAvailable,
                         inSingleCapture = inSingleCaptureMode.value,
                         hasManualExposure = camera.manualExposureLimits != null,
                         hasAutoFocus = camera.supportsHdrPhotoAutoFocus,

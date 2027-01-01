@@ -8,6 +8,7 @@ package org.lineageos.aperture.utils
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertNotSame
 import org.junit.Assert.fail
+import org.junit.Assume.assumeFalse
 import org.junit.Test
 
 class HdrFusionTest {
@@ -40,6 +41,37 @@ class HdrFusionTest {
         assertIllegalArgument {
             HdrFusion.fuse(listOf(IntArray(0)), 65536, 65536)
         }
+    }
+
+    @Test
+    fun rejectsMismatchedLaterFrame() {
+        assertIllegalArgument {
+            HdrFusion.fuse(listOf(IntArray(4), IntArray(3)), 2, 2)
+        }
+    }
+
+    @Test
+    fun rejectsOverflowBeforeSingleFrameShortcut() {
+        assertIllegalArgument {
+            HdrFusion.fuse(listOf(IntArray(0)), 65536, 65536)
+        }
+    }
+
+    @Test
+    fun rejectsUnavailableNativeMultiFrameFusion() {
+        assumeFalse(HdrFusion.isAvailable)
+        try {
+            HdrFusion.fuse(listOf(IntArray(1), IntArray(1)), 1, 1)
+            fail("Expected IllegalStateException")
+        } catch (_: IllegalStateException) {
+        }
+    }
+
+    @Test
+    fun singleFrameCopyDoesNotRequireNativeLibrary() {
+        assumeFalse(HdrFusion.isAvailable)
+        val frame = intArrayOf(0xFF00FF00.toInt())
+        assertArrayEquals(frame, HdrFusion.fuse(listOf(frame), 1, 1))
     }
 
     private fun assertIllegalArgument(block: () -> Unit) {

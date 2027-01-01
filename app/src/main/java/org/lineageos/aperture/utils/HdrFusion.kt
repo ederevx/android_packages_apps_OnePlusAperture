@@ -44,6 +44,9 @@ internal object HdrFusion {
             return frames[0].copyOf()
         }
         check(nativeAvailable) { "Native HDR fusion is unavailable" }
+        if (isCancelled()) {
+            throw InterruptedException("HDR fusion cancelled")
+        }
         return nativeFuse(
             frames.toTypedArray(),
             width,

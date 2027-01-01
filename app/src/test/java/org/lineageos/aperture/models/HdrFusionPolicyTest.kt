@@ -16,6 +16,7 @@ class HdrFusionPolicyTest {
     private val supported = HdrFusionPolicy.Inputs(
         cameraMode = CameraMode.PHOTO,
         facing = CameraFacing.BACK,
+        nativeAvailable = true,
         inSingleCapture = false,
         hasManualExposure = true,
         hasAutoFocus = true,
@@ -39,6 +40,7 @@ class HdrFusionPolicyTest {
             supported.copy(cameraMode = CameraMode.PRO),
             supported.copy(cameraMode = CameraMode.VIDEO),
             supported.copy(facing = CameraFacing.FRONT),
+            supported.copy(nativeAvailable = false),
             supported.copy(inSingleCapture = true),
             supported.copy(hasManualExposure = false),
             supported.copy(hasAutoFocus = false),
@@ -86,6 +88,22 @@ class HdrFusionPolicyTest {
             it.exposureTimeNs
         })
         assertTrue(plan.all { it.sensitivity == 800 })
+    }
+
+    @Test
+    fun plansTwoFrameFallbackWhenBoundsCollapseOneExposure() {
+        val plan = HdrFusionPolicy.plan(
+            baseExposureTimeNs = 1_000_000L,
+            baseSensitivity = 200,
+            exposureRangeNs = 1_000_000L..20_000_000L,
+            sensitivityRange = 100..800,
+            maxFrameDurationNs = 20_000_000L,
+        )
+        assertNotNull(plan)
+        assertEquals(
+            listOf(1_000_000L, 4_000_000L),
+            plan!!.map { it.exposureTimeNs },
+        )
     }
 
     @Test

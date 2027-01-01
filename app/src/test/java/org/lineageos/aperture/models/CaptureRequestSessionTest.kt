@@ -71,6 +71,38 @@ class CaptureRequestSessionTest {
         assertTrue(session.isCurrentRequestState(binding, secondState, "config"))
     }
 
+    @Test
+    fun terminalInitialRequestFailureReportsCameraConfigurationFailure() {
+        val session = session()
+        session.publishConfiguration("config")
+        requireNotNull(session.beginBinding("config"))
+        val state = requireNotNull(session.requestState)
+
+        assertEquals(
+            CaptureRequestSession.FailureKind.CAMERA_CONFIGURATION,
+            session.onRequestFailed(state.revision),
+        )
+        assertFalse(session.requestReady)
+    }
+
+    @Test
+    fun manualControlFailureReportsRecoverableFailureAndAllowsRecovery() {
+        val session = session()
+        session.publishConfiguration("config")
+        requireNotNull(session.beginBinding("config"))
+        session.setManualControls("manual")
+        val failedState = requireNotNull(session.requestState)
+
+        assertEquals(
+            CaptureRequestSession.FailureKind.MANUAL_CONTROLS,
+            session.onRequestFailed(failedState.revision),
+        )
+        assertFalse(session.requestReady)
+        val recoveredState = requireNotNull(session.requestState)
+        assertTrue(session.onRequestApplied(recoveredState.revision))
+        assertTrue(session.requestReady)
+    }
+
     private fun session() = CaptureRequestSession<String, String>(
         cameraIdOf = { it },
         reconcileManualControls = { _, _, _ -> null },

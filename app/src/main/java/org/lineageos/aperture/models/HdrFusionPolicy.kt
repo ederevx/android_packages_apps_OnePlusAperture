@@ -15,6 +15,7 @@ internal object HdrFusionPolicy {
     data class Inputs(
         val cameraMode: CameraMode,
         val facing: CameraFacing,
+        val nativeAvailable: Boolean,
         val inSingleCapture: Boolean,
         val hasManualExposure: Boolean,
         val hasAutoFocus: Boolean,
@@ -33,7 +34,8 @@ internal object HdrFusionPolicy {
     )
 
     fun supportsPhotoHdr(inputs: Inputs): Boolean =
-        inputs.cameraMode == CameraMode.PHOTO &&
+        inputs.nativeAvailable &&
+            inputs.cameraMode == CameraMode.PHOTO &&
             inputs.facing == CameraFacing.BACK &&
             !inputs.inSingleCapture &&
             inputs.hasManualExposure &&

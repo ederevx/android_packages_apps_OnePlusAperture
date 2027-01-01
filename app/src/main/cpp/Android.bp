@@ -8,6 +8,7 @@ cc_library_shared {
     srcs: [
         "hdr_fusion_core.cpp",
         "hdr_fusion_jni.cpp",
+        "hdr_fusion_workers.cpp",
     ],
     cpp_std: "c++17",
     cppflags: [
