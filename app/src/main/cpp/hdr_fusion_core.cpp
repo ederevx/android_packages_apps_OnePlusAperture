@@ -633,6 +633,9 @@ void ReadReferenceRgb(const FusionRows& rows, int32_t x, int32_t y,
 
 double SampleResidual(const FusionRows& rows, int32_t candidateIndex,
                       int32_t x, int32_t y) {
+    if (x < 0 || x >= rows.width || y < 0 || y >= rows.height) {
+        return INFINITY;
+    }
     const Offset offset = rows.offsets[candidateIndex];
     const int32_t sx = x + offset.x;
     const int32_t sy = y + offset.y;

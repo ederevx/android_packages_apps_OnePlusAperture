@@ -36,6 +36,8 @@ import android.view.GestureDetector
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.Surface
+import android.view.SurfaceHolder
+import android.view.SurfaceView
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -121,6 +123,7 @@ import kotlinx.coroutines.guava.await
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.resume
 import org.lineageos.aperture.ext.camera2CameraControl
@@ -219,6 +222,7 @@ import java.io.FileNotFoundException
 import java.io.InputStream
 import java.io.OutputStream
 import java.util.Locale
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.roundToLong
@@ -260,6 +264,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
     private val photoUltraHdrButton by lazy { findViewById<Button>(R.id.photoUltraHdrButton) }
     private val photoHdrButton by lazy { findViewById<Button>(R.id.photoHdrButton) }
     private val previewBlurView by lazy { findViewById<PreviewBlurView>(R.id.previewBlurView) }
+    private val hdrPreviewSurface by lazy { findViewById<SurfaceView>(R.id.hdrPreviewSurface) }
     private val proButton by lazy { findViewById<ImageButton>(R.id.proButton) }
     private val proChevron by lazy { findViewById<ImageView>(R.id.proChevron) }
     private val proDropdownBackground by lazy { findViewById<View>(R.id.proDropdownBackground) }
@@ -2718,6 +2723,61 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         }
     }
 
+    private suspend fun acquireHdrPreviewSurface(
+        width: Int,
+        height: Int,
+    ): Surface? {
+        val view = hdrPreviewSurface
+        view.holder.setFixedSize(width, height)
+        view.visibility = View.VISIBLE
+        val holder = view.holder
+        holder.surface?.takeIf { it.isValid }?.let { return it }
+        val surface = withTimeoutOrNull(HdrProcessingConfig.HDR_BURST_OPEN_TIMEOUT_MS) {
+            suspendCancellableCoroutine<Surface?> { continuation ->
+                lateinit var callback: SurfaceHolder.Callback
+                callback = object : SurfaceHolder.Callback {
+                    override fun surfaceCreated(h: SurfaceHolder) {
+                        val created = h.surface
+                        if (created != null && created.isValid && continuation.isActive) {
+                            h.removeCallback(callback)
+                            continuation.resume(created)
+                        }
+                    }
+
+                    override fun surfaceChanged(
+                        h: SurfaceHolder,
+                        format: Int,
+                        width: Int,
+                        height: Int,
+                    ) = Unit
+
+                    override fun surfaceDestroyed(h: SurfaceHolder) {
+                        h.removeCallback(callback)
+                        if (continuation.isActive) {
+                            continuation.resume(null)
+                        }
+                    }
+                }
+                holder.addCallback(callback)
+                continuation.invokeOnCancellation { holder.removeCallback(callback) }
+                holder.surface?.takeIf { it.isValid }?.let { created ->
+                    if (continuation.isActive) {
+                        holder.removeCallback(callback)
+                        continuation.resume(created)
+                    }
+                }
+            }
+        }
+        if (surface == null) {
+            view.visibility = View.GONE
+        }
+        return surface
+    }
+
+    private fun hideHdrPreviewSurface() {
+        hdrPreviewSurface.visibility = View.GONE
+    }
+
     private suspend fun executeHdrPhotoCapture(request: HdrPhotoRequest) {
         var provider: androidx.camera.lifecycle.ProcessCameraProvider? = null
         var session: HdrPhotoSession? = null
@@ -2817,6 +2877,17 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                     request.configuration.photoAspectRatio,
                 )
             )
+            val camera2PreviewSurface = if (conservativeBurstSelection != null) {
+                acquireHdrPreviewSurface(
+                    conservativeBurstSelection.preview.width,
+                    conservativeBurstSelection.preview.height,
+                )
+            } else {
+                null
+            }
+            if (conservativeBurstSelection != null && camera2PreviewSurface == null) {
+                Log.w(LOG_TAG, "HDR Camera2 preview surface unavailable, using CameraX")
+            }
             hdrPreviewRestoration.coverForCapture(request.requestRevision)
             showPreviewBlur()
             gridView.animate().cancel()
@@ -2896,13 +2967,14 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
             var decodedFrames: List<DecodedHdrFrame>? = null
             var usedBurstBackend = false
 
-            if (conservativeBurstSelection != null) {
+            if (conservativeBurstSelection != null && camera2PreviewSurface != null) {
                 val cameraManager = getSystemService(CameraManager::class.java)
                     ?: error("CameraManager is unavailable")
                 val burst = HdrCamera2Session(
                     cameraManager,
                     request.configuration.camera.cameraId,
                     request.configuration.camera.availableCaptureRequestKeys,
+                    camera2PreviewSurface,
                     conservativeBurstSelection,
                     request,
                 )
@@ -2953,11 +3025,25 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                         burstCollector = collector
                         usedBurstBackend = true
                         acquisition = HdrAcquisition(metering.orientation, bracket)
+                        val burstDeadlineNs = System.nanoTime() +
+                            actualSelection.acquisitionTimeoutMs * 1_000_000L
                         val decodedBurst =
                             HdrBracketPipeline.collectBurst<DecodedHdrFrame>(
                                 count = bracket.exposures.size,
                                 awaitFrame = { index ->
-                                    collector.awaitFrame(index)
+                                    val remainingNs = burstDeadlineNs - System.nanoTime()
+                                    if (remainingNs <= 0L) {
+                                        throw TimeoutException(
+                                            "HDR Camera2 burst acquisition timed out"
+                                        )
+                                    }
+                                    val remainingMs =
+                                        (remainingNs + 999_999L) / 1_000_000L
+                                    withTimeoutOrNull(remainingMs) {
+                                        collector.awaitFrame(index)
+                                    } ?: throw TimeoutException(
+                                        "HDR Camera2 burst acquisition timed out"
+                                    )
                                 },
                                 decode = { index, frame, first ->
                                     decodeHdrFrame(
@@ -3012,6 +3098,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
             }
 
             if (!usedBurstBackend) {
+                hideHdrPreviewSurface()
                 ensureHdrOwned()
                 ensureStarted()
                 val fallbackStartMs = SystemClock.elapsedRealtime()
@@ -3195,14 +3282,16 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                 )
             )
         } finally {
+            burstCollector?.close()
+            burstCollector = null
             var released = true
             try {
                 val currentCamera2 = camera2Session
                 val currentSession = session
                 if (currentCamera2 != null) {
-                    released = currentCamera2.closeAndAwait()
-                    burstCollector?.close()
-                    burstCollector = null
+                    released = withContext(NonCancellable) {
+                        currentCamera2.closeAndAwait()
+                    }
                     recordTiming("session_closed")
                     if (released) {
                         camera2Session = null
@@ -3228,6 +3317,9 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                 released = false
             } finally {
                 try {
+                    if (released) {
+                        hideHdrPreviewSurface()
+                    }
                     if (released && ordinaryDetached) {
                         restoreOrdinaryPhotoPreview()
                         recordTiming("ordinary_preview_restored")
@@ -3453,6 +3545,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
     }
 
     private fun finishHdrPhotoRelease(revision: Long) {
+        hideHdrPreviewSurface()
         if (viewModel.hasHdrPhotoOwnership(revision) &&
             viewModel.completeHdrPhotoCapture(revision) &&
             viewModel.endHdrPhotoOwnership(revision)
@@ -3474,6 +3567,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                 )
             ) {
                 pendingHdrRelease = null
+                hideHdrPreviewSurface()
                 return
             }
             val released = pending.release()

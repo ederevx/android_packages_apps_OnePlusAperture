@@ -24,6 +24,7 @@ internal object HdrProcessingConfig {
     const val HDR_BURST_ASPECT_TOLERANCE = 0.02
     const val HDR_BURST_OPEN_TIMEOUT_MS = 3_000L
     const val HDR_BURST_METERING_TIMEOUT_MS = 2_000L
+    const val HDR_BURST_METERING_SETTLE_MS = 800L
     const val HDR_BURST_ACQUISITION_CAP_MS = 5_000L
     const val HDR_BURST_CLOSE_TIMEOUT_MS = 2_000L
     const val HDR_BURST_SCHEDULING_MARGIN_MS = 750L

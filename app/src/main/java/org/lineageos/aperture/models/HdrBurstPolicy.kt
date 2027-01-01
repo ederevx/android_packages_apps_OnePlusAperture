@@ -90,26 +90,10 @@ internal object HdrBurstPolicy {
         val preview = inputs.previewOutputs
             .filter { output ->
                 validOutput(output) &&
-                    aspectMatches(output, inputs.photoAspectRatio)
+                    aspectMatches(output, inputs.photoAspectRatio) &&
+                    output.pixelCount <= HdrProcessingConfig.HDR_BURST_MAX_PREVIEW_PIXELS
             }
-            .minByOrNull { output ->
-                if (output.pixelCount <= HdrProcessingConfig.HDR_BURST_MAX_PREVIEW_PIXELS) {
-                    0
-                } else {
-                    1
-                }
-            }
-            ?.let { candidate ->
-                inputs.previewOutputs
-                    .filter { output ->
-                        validOutput(output) &&
-                            aspectMatches(output, inputs.photoAspectRatio) &&
-                            output.pixelCount <=
-                            HdrProcessingConfig.HDR_BURST_MAX_PREVIEW_PIXELS
-                    }
-                    .maxByOrNull { it.pixelCount }
-                    ?: candidate
-            }
+            .maxByOrNull { it.pixelCount }
             ?: return null
         val peakBytes = estimatePeakMemoryBytes(jpeg.pixelCount, frameCount)
             ?: return null

@@ -70,6 +70,21 @@ class HdrBurstPolicyTest {
     }
 
     @Test
+    fun rejectsOversizedPreviewOutputs() {
+        val oversizedPreview = HdrBurstPolicy.Output(
+            1920,
+            1440,
+            16_666_666L,
+            0L,
+        )
+        assertNull(
+            HdrBurstPolicy.select(
+                base.copy(previewOutputs = listOf(oversizedPreview))
+            )
+        )
+    }
+
+    @Test
     fun rejectsMissingCapabilitiesAndControlKeys() {
         val rejected = listOf(
             base.copy(photoEligible = false),

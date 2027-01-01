@@ -5,6 +5,7 @@
 
 package org.lineageos.aperture.utils
 
+import android.graphics.ImageFormat
 import android.graphics.Rect
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
@@ -16,15 +17,8 @@ import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.params.SessionConfiguration
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.TotalCaptureResult
-import android.hardware.camera2.params.StreamConfigurationMap
 import android.media.Image
 import android.media.ImageReader
-import android.opengl.EGL14
-import android.opengl.EGLConfig
-import android.opengl.EGLContext
-import android.opengl.EGLDisplay
-import android.opengl.EGLSurface
-import android.opengl.GLES20
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
@@ -32,16 +26,12 @@ import android.util.Log
 import android.view.Surface
 import androidx.exifinterface.media.ExifInterface
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.lineageos.aperture.models.HdrBurstPolicy
 import org.lineageos.aperture.models.HdrFusionPolicy
 import org.lineageos.aperture.models.HdrProcessingConfig
-import java.util.concurrent.CancellationException
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -56,6 +46,7 @@ internal class HdrCamera2Session(
     private val cameraManager: CameraManager,
     private val cameraId: String,
     private val availableRequestKeys: Set<CaptureRequest.Key<*>>,
+    private val previewSurface: Surface,
     private val selection: HdrBurstPolicy.Selection,
     private val request: HdrPhotoRequest,
 ) {
@@ -92,12 +83,6 @@ internal class HdrCamera2Session(
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
     private var jpegReader: ImageReader? = null
-    private var previewSurface: Surface? = null
-    private var previewSurfaceTexture: android.graphics.SurfaceTexture? = null
-    private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
-    private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
-    private var eglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
-    private var eglTextureId = 0
     private var characteristics: CameraCharacteristics? = null
     private var activeArray: Rect? = null
     private var maxFrameDurationNs: Long = Long.MAX_VALUE
@@ -112,6 +97,8 @@ internal class HdrCamera2Session(
     private var currentSequenceId: Int? = null
     private var closedDeferred: CompletableDeferred<Unit>? = null
     private var closeCompleted = false
+    private var meteringStartedAtMs: Long = 0L
+    private var awbLockRequested = false
 
     var hasSubmitted: Boolean = false
         private set
@@ -136,6 +123,7 @@ internal class HdrCamera2Session(
             request: CaptureRequest,
             failure: android.hardware.camera2.CaptureFailure,
         ) {
+            Log.w(LOG_TAG, "HDR metering capture failed: ${failure.reason}")
             failMetering(IllegalStateException("HDR metering capture failed: ${failure.reason}"))
         }
 
@@ -210,39 +198,7 @@ internal class HdrCamera2Session(
         }
     }
 
-    private val deviceCallback = object : CameraDevice.StateCallback() {
-        override fun onOpened(camera: CameraDevice) {
-            if (state == State.CLOSING) {
-                camera.close()
-                return
-            }
-            cameraDevice = camera
-            closedDeferred = CompletableDeferred()
-        }
-
-        override fun onDisconnected(camera: CameraDevice) {
-            activeCollector?.fail(
-                IllegalStateException("HDR camera was disconnected")
-            )
-            failMetering(IllegalStateException("HDR camera was disconnected"))
-            camera.close()
-            closedDeferred?.let { if (!it.isCompleted) it.complete(Unit) }
-        }
-
-        override fun onError(camera: CameraDevice, error: Int) {
-            activeCollector?.fail(
-                IllegalStateException("HDR camera error $error")
-            )
-            failMetering(IllegalStateException("HDR camera error $error"))
-            camera.close()
-            closedDeferred?.let { if (!it.isCompleted) it.complete(Unit) }
-        }
-
-        override fun onClosed(camera: CameraDevice) {
-            closedDeferred?.let { if (!it.isCompleted) it.complete(Unit) }
-        }
-    }
-
+    // Device lifecycle is handled by the callback created during open.
     suspend fun openAndMeter(): Metering {
         check(state == State.CLOSED) { "HDR Camera2 session is not closed" }
         state = State.OPENING
@@ -272,13 +228,6 @@ internal class HdrCamera2Session(
             "HDR camera has no usable focus lock"
         }
 
-        val prepared = withContext(Dispatchers.IO) {
-            runOnCameraThreadAndWait { setupPreviewGl() }
-        }
-        if (!prepared) {
-            state = State.CLOSED
-            throw IllegalStateException("Unable to prepare HDR Camera2 preview sink")
-        }
         try {
             val device = openCameraWithTimeout()
             openedAtMs = SystemClock.elapsedRealtime()
@@ -287,8 +236,8 @@ internal class HdrCamera2Session(
             val reader = ImageReader.newInstance(
                 selection.jpeg.width,
                 selection.jpeg.height,
-                android.graphics.ImageFormat.JPEG,
-                2,
+                ImageFormat.JPEG,
+                HdrProcessingConfig.HDR_BURST_MAX_FRAMES,
             )
             jpegReader = reader
             reader.setOnImageAvailableListener({ imageReader ->
@@ -297,6 +246,8 @@ internal class HdrCamera2Session(
             val session = createCaptureSession(device)
             captureSession = session
             state = State.METERING
+            meteringStartedAtMs = SystemClock.elapsedRealtime()
+            awbLockRequested = false
             val deferred = CompletableDeferred<Metering>()
             meteringDeferred = deferred
             val previewRequest = buildPreviewRequest(lockAwb = false)
@@ -305,7 +256,9 @@ internal class HdrCamera2Session(
                 HdrProcessingConfig.HDR_BURST_METERING_TIMEOUT_MS
             ) {
                 deferred.await()
-            } ?: throw TimeoutException("HDR Camera2 metering timed out")
+            } ?: throw TimeoutException(
+                "HDR Camera2 metering timed out"
+            )
             meteredAtMs = SystemClock.elapsedRealtime()
             state = State.READY
             return metering
@@ -404,7 +357,11 @@ internal class HdrCamera2Session(
         }
     }
 
-    suspend fun closeAndAwait(): Boolean {
+    suspend fun closeAndAwait(): Boolean = withContext(NonCancellable) {
+        closeAndAwaitInternal()
+    }
+
+    private suspend fun closeAndAwaitInternal(): Boolean {
         if (closeCompleted) return true
         synchronized(cleanupLock) {
             if (closeCompleted) return true
@@ -420,7 +377,7 @@ internal class HdrCamera2Session(
         val reader = jpegReader
         var clean = true
         var deviceClosed = true
-        var resourcesReleased = true
+        var resourcesReleased = reader == null
         try {
             session?.let {
                 try {
@@ -454,7 +411,7 @@ internal class HdrCamera2Session(
             val cleanupDone = CompletableDeferred<Unit>()
             val posted = cameraHandler.post {
                 try {
-                    cleanupPreviewGl()
+                    reader?.setOnImageAvailableListener(null, null)
                     reader?.close()
                     cleanupDone.complete(Unit)
                 } catch (e: Exception) {
@@ -462,7 +419,7 @@ internal class HdrCamera2Session(
                 }
             }
             if (!posted) {
-                resourcesReleased = false
+                resourcesReleased = reader == null
                 clean = false
             } else {
                 val cleanupResult = try {
@@ -478,6 +435,8 @@ internal class HdrCamera2Session(
                 if (cleanupResult == null) {
                     resourcesReleased = false
                     clean = false
+                } else {
+                    resourcesReleased = true
                 }
             }
             if (deviceClosed && resourcesReleased) {
@@ -524,15 +483,31 @@ internal class HdrCamera2Session(
             return
         }
         val locked = request.get(CaptureRequest.CONTROL_AWB_LOCK) == true
+        if (result.get(CaptureResult.CONTROL_AE_STATE) ==
+            CameraMetadata.CONTROL_AE_STATE_SEARCHING
+        ) {
+            return
+        }
         if (!locked) {
-            if (!isMeteringSettled(result)) return
+            if (awbLockRequested) return
+            if (!isMeteringSettled(result) &&
+                SystemClock.elapsedRealtime() - meteringStartedAtMs <
+                HdrProcessingConfig.HDR_BURST_METERING_SETTLE_MS
+            ) {
+                return
+            }
+            awbLockRequested = true
             try {
+                if (Log.isLoggable(LOG_TAG, Log.DEBUG)) {
+                    Log.d(LOG_TAG, "metering settled; locking AWB")
+                }
                 session.setRepeatingRequest(
                     buildPreviewRequest(lockAwb = true),
                     previewCallback,
                     cameraHandler,
                 )
             } catch (e: Exception) {
+                Log.w(LOG_TAG, "Failed to issue locked AWB preview request", e)
                 failMetering(e)
             }
             return
@@ -542,18 +517,16 @@ internal class HdrCamera2Session(
         meteredFocusDistance = focusDistance
         val frameDurationNs = result.get(CaptureResult.SENSOR_FRAME_DURATION)
             ?.takeIf { it > 0L }
-        if (deferred.complete(
-                Metering(
-                    exposureTimeNs = exposureTimeNs,
-                    sensitivity = sensitivity,
-                    frameDurationNs = frameDurationNs,
-                    orientation = outputOrientation,
-                    jpegOrientation = jpegOrientation,
-                )
+        deferred.complete(
+            Metering(
+                exposureTimeNs = exposureTimeNs,
+                sensitivity = sensitivity,
+                frameDurationNs = frameDurationNs,
+                orientation = outputOrientation,
+                jpegOrientation = jpegOrientation,
             )
-        ) {
-            state = State.READY
-        }
+        )
+        state = State.READY
     }
 
     private fun isMeteringSettled(result: TotalCaptureResult): Boolean {
@@ -580,14 +553,10 @@ internal class HdrCamera2Session(
     }
 
     private fun buildPreviewRequest(lockAwb: Boolean): CaptureRequest {
-        val session = captureSession
-            ?: throw IllegalStateException("HDR Camera2 session is unavailable")
-        val surface = previewSurface
-            ?: throw IllegalStateException("HDR Camera2 preview surface is unavailable")
         val builder = cameraDevice!!.createCaptureRequest(
             CameraDevice.TEMPLATE_PREVIEW
         )
-        builder.addTarget(surface)
+        builder.addTarget(previewSurface)
         builder.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
         builder.set(
             CaptureRequest.CONTROL_AE_MODE,
@@ -617,17 +586,14 @@ internal class HdrCamera2Session(
     private fun applyZoom(builder: CaptureRequest.Builder) {
         val active = activeArray ?: return
         if (CaptureRequest.SCALER_CROP_REGION !in availableRequestKeys) return
-        val zoom = (request.zoomRatio ?: 1f).coerceAtLeast(1f)
-        val crop = if (zoom <= 1.0001f) {
-            Rect(active)
-        } else {
-            val width = (active.width() / zoom).toInt().coerceAtLeast(1)
-            val height = (active.height() / zoom).toInt().coerceAtLeast(1)
-            val left = active.left + (active.width() - width) / 2
-            val top = active.top + (active.height() - height) / 2
-            Rect(left, top, left + width, top + height)
-        }
-        builder.set(CaptureRequest.SCALER_CROP_REGION, crop)
+        val zoom = request.zoomRatio
+            ?.takeIf { it.isFinite() && it > 1.0001f }
+            ?: return
+        val width = (active.width() / zoom).toInt().coerceAtLeast(1)
+        val height = (active.height() / zoom).toInt().coerceAtLeast(1)
+        val left = active.left + (active.width() - width) / 2
+        val top = active.top + (active.height() - height) / 2
+        builder.set(CaptureRequest.SCALER_CROP_REGION, Rect(left, top, left + width, top + height))
     }
 
     private fun drainImages(reader: ImageReader) {
@@ -703,10 +669,26 @@ internal class HdrCamera2Session(
                         object : CameraDevice.StateCallback() {
                             override fun onOpened(camera: CameraDevice) {
                                 pendingDevice = camera
+                                if (closedDeferred == null) {
+                                    closedDeferred = CompletableDeferred()
+                                }
                                 finishSuccess(camera)
                             }
 
                             override fun onDisconnected(camera: CameraDevice) {
+                                if (finished) {
+                                    activeCollector?.fail(
+                                        IllegalStateException("HDR camera was disconnected")
+                                    )
+                                    failMetering(
+                                        IllegalStateException("HDR camera was disconnected")
+                                    )
+                                    camera.close()
+                                    closedDeferred?.let {
+                                        if (!it.isCompleted) it.complete(Unit)
+                                    }
+                                    return
+                                }
                                 camera.close()
                                 finishFailure(
                                     IllegalStateException(
@@ -716,6 +698,19 @@ internal class HdrCamera2Session(
                             }
 
                             override fun onError(camera: CameraDevice, error: Int) {
+                                if (finished) {
+                                    activeCollector?.fail(
+                                        IllegalStateException("HDR camera error $error")
+                                    )
+                                    failMetering(
+                                        IllegalStateException("HDR camera error $error")
+                                    )
+                                    camera.close()
+                                    closedDeferred?.let {
+                                        if (!it.isCompleted) it.complete(Unit)
+                                    }
+                                    return
+                                }
                                 camera.close()
                                 if ((error == ERROR_CAMERA_IN_USE ||
                                         error == ERROR_MAX_CAMERAS_IN_USE) &&
@@ -729,6 +724,12 @@ internal class HdrCamera2Session(
                                             "Unable to open HDR camera: $error"
                                         )
                                     )
+                                }
+                            }
+
+                            override fun onClosed(camera: CameraDevice) {
+                                closedDeferred?.let {
+                                    if (!it.isCompleted) it.complete(Unit)
                                 }
                             }
                         },
@@ -753,13 +754,11 @@ internal class HdrCamera2Session(
     @Suppress("DEPRECATION")
     private suspend fun createCaptureSession(device: CameraDevice): CameraCaptureSession =
         suspendCancellableCoroutine { continuation ->
-            val preview = previewSurface
-                ?: throw IllegalStateException("HDR preview surface is unavailable")
             val reader = jpegReader
                 ?: throw IllegalStateException("HDR JPEG reader is unavailable")
-            validateSessionConfiguration(device, preview, reader.surface)
+            validateSessionConfiguration(device, previewSurface, reader.surface)
             device.createCaptureSession(
-                listOf(preview, reader.surface),
+                listOf(previewSurface, reader.surface),
                 object : CameraCaptureSession.StateCallback() {
                     override fun onConfigured(session: CameraCaptureSession) {
                         if (!continuation.isActive) {
@@ -811,169 +810,6 @@ internal class HdrCamera2Session(
         } catch (_: IllegalArgumentException) {
         } catch (_: android.hardware.camera2.CameraAccessException) {
         }
-    }
-
-    private fun setupPreviewGl(): Boolean {
-        val display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
-        if (display == EGL14.EGL_NO_DISPLAY) return false
-        val version = IntArray(2)
-        if (!EGL14.eglInitialize(display, version, 0, version, 1)) return false
-        val configAttributes = intArrayOf(
-            EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
-            EGL14.EGL_SURFACE_TYPE, EGL14.EGL_PBUFFER_BIT,
-            EGL14.EGL_RED_SIZE, 8,
-            EGL14.EGL_GREEN_SIZE, 8,
-            EGL14.EGL_BLUE_SIZE, 8,
-            EGL14.EGL_NONE,
-        )
-        val configs = arrayOfNulls<EGLConfig>(1)
-        val configCount = IntArray(1)
-        if (!EGL14.eglChooseConfig(
-                display,
-                configAttributes,
-                0,
-                configs,
-                0,
-                1,
-                configCount,
-                0,
-            ) ||
-            configCount[0] <= 0 ||
-            configs[0] == null
-        ) {
-            EGL14.eglTerminate(display)
-            return false
-        }
-        val contextAttributes = intArrayOf(
-            EGL14.EGL_CONTEXT_CLIENT_VERSION, 2,
-            EGL14.EGL_NONE,
-        )
-        val context = EGL14.eglCreateContext(
-            display,
-            configs[0],
-            EGL14.EGL_NO_CONTEXT,
-            contextAttributes,
-            0,
-        )
-        if (context == null || context == EGL14.EGL_NO_CONTEXT) {
-            EGL14.eglTerminate(display)
-            return false
-        }
-        val surfaceAttributes = intArrayOf(
-            EGL14.EGL_WIDTH, 1,
-            EGL14.EGL_HEIGHT, 1,
-            EGL14.EGL_NONE,
-        )
-        val pbuffer = EGL14.eglCreatePbufferSurface(
-            display,
-            configs[0],
-            surfaceAttributes,
-            0,
-        )
-        if (pbuffer == null || pbuffer == EGL14.EGL_NO_SURFACE) {
-            EGL14.eglDestroyContext(display, context)
-            EGL14.eglTerminate(display)
-            return false
-        }
-        if (!EGL14.eglMakeCurrent(display, pbuffer, pbuffer, context)) {
-            EGL14.eglDestroySurface(display, pbuffer)
-            EGL14.eglDestroyContext(display, context)
-            EGL14.eglTerminate(display)
-            return false
-        }
-        val textureIds = IntArray(1)
-        GLES20.glGenTextures(1, textureIds, 0)
-        if (textureIds[0] == 0) {
-            EGL14.eglMakeCurrent(
-                display,
-                EGL14.EGL_NO_SURFACE,
-                EGL14.EGL_NO_SURFACE,
-                EGL14.EGL_NO_CONTEXT,
-            )
-            EGL14.eglDestroySurface(display, pbuffer)
-            EGL14.eglDestroyContext(display, context)
-            EGL14.eglTerminate(display)
-            return false
-        }
-        val texture = android.graphics.SurfaceTexture(textureIds[0])
-        texture.setDefaultBufferSize(
-            selection.preview.width,
-            selection.preview.height,
-        )
-        texture.setOnFrameAvailableListener({ incoming ->
-            try {
-                incoming.updateTexImage()
-            } catch (e: Exception) {
-                Log.w(LOG_TAG, "Unable to drain HDR preview frame", e)
-            }
-        }, cameraHandler)
-        eglDisplay = display
-        eglContext = context
-        eglSurface = pbuffer
-        eglTextureId = textureIds[0]
-        previewSurfaceTexture = texture
-        previewSurface = Surface(texture)
-        return true
-    }
-
-    private fun cleanupPreviewGl() {
-        try {
-            previewSurfaceTexture?.setOnFrameAvailableListener(null)
-            previewSurface?.release()
-            previewSurfaceTexture?.release()
-            if (eglDisplay != EGL14.EGL_NO_DISPLAY &&
-                eglContext != EGL14.EGL_NO_CONTEXT
-            ) {
-                EGL14.eglMakeCurrent(
-                    eglDisplay,
-                    EGL14.EGL_NO_SURFACE,
-                    EGL14.EGL_NO_SURFACE,
-                    EGL14.EGL_NO_CONTEXT,
-                )
-                if (eglTextureId != 0) {
-                    GLES20.glDeleteTextures(
-                        1,
-                        intArrayOf(eglTextureId),
-                        0,
-                    )
-                }
-                if (eglSurface != EGL14.EGL_NO_SURFACE) {
-                    EGL14.eglDestroySurface(eglDisplay, eglSurface)
-                }
-                EGL14.eglDestroyContext(eglDisplay, eglContext)
-                EGL14.eglTerminate(eglDisplay)
-            }
-        } finally {
-            previewSurface = null
-            previewSurfaceTexture = null
-            eglDisplay = EGL14.EGL_NO_DISPLAY
-            eglContext = EGL14.EGL_NO_CONTEXT
-            eglSurface = EGL14.EGL_NO_SURFACE
-            eglTextureId = 0
-        }
-    }
-
-    private fun runOnCameraThreadAndWait(block: () -> Boolean): Boolean {
-        val latch = CountDownLatch(1)
-        var result = false
-        cameraHandler.post {
-            result = try {
-                block()
-            } catch (e: Exception) {
-                Log.w(LOG_TAG, "Unable to configure HDR preview sink", e)
-                false
-            } finally {
-                latch.countDown()
-            }
-        }
-        if (!latch.await(
-                HdrProcessingConfig.HDR_BURST_OPEN_TIMEOUT_MS,
-                TimeUnit.MILLISECONDS,
-            )
-        ) {
-            return false
-        }
-        return result
     }
 
     private fun computeJpegOrientation(sensorOrientation: Int): Int {
