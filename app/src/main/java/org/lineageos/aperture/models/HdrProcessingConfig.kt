@@ -15,6 +15,7 @@ package org.lineageos.aperture.models
 internal object HdrProcessingConfig {
     const val MAX_PROCESSING_PIXELS = 4_000_000L
     const val ALIGNMENT_GRID_WIDTH = 512
+    const val REFINE_GRID_WIDTH = 2048
     const val MAX_SEARCH_RADIUS = 6
     const val MIN_ALIGNMENT_IMPROVEMENT_RATIO = 0.85
     const val JPEG_QUALITY = 95

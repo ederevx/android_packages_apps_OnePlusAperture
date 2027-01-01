@@ -21,6 +21,7 @@ import kotlin.math.sqrt
 internal object HdrFusion {
     private val maxSearchRadius = HdrProcessingConfig.MAX_SEARCH_RADIUS
     private val alignmentGridWidth = HdrProcessingConfig.ALIGNMENT_GRID_WIDTH
+    private val refineGridWidth = HdrProcessingConfig.REFINE_GRID_WIDTH
     private val minImprovementRatio = HdrProcessingConfig.MIN_ALIGNMENT_IMPROVEMENT_RATIO
 
     data class Offset(val x: Int, val y: Int)
@@ -146,7 +147,7 @@ internal object HdrFusion {
         var currentScaleX = initialScaleX
         var currentScaleY = initialScaleY
         val levels = buildList {
-            if (width > alignmentGridWidth) add(min(width, 2048))
+            if (width > alignmentGridWidth) add(min(width, refineGridWidth))
         }
         for (targetWidth in levels) {
             val gridWidth = min(width, targetWidth)
@@ -159,17 +160,22 @@ internal object HdrFusion {
             val frameGrid = normalizedLumaGrid(
                 lumaGrid(frame, width, gridWidth, gridHeight, scaleX, scaleY),
             )
-            val zeroScore = gridScore(referenceGrid, frameGrid, gridWidth, gridHeight, 0, 0)
+            val centerX = (current.x.toDouble() / scaleX).roundToInt()
+            val centerY = (current.y.toDouble() / scaleY).roundToInt()
+            val radiusX = max(maxSearchRadius, max(1, ceil(currentScaleX.toDouble() / scaleX).toInt() + 1))
+            val radiusY = max(maxSearchRadius, max(1, ceil(currentScaleY.toDouble() / scaleY).toInt() + 1))
+            val marginX = abs(centerX) + radiusX
+            val marginY = abs(centerY) + radiusY
+            val zeroScore = gridScore(
+                referenceGrid, frameGrid, gridWidth, gridHeight, 0, 0,
+                marginX, marginY,
+            )
             if (zeroScore <= 1e-6) {
                 current = Offset(0, 0)
                 currentScaleX = scaleX
                 currentScaleY = scaleY
                 continue
             }
-            val centerX = (current.x.toDouble() / scaleX).roundToInt()
-            val centerY = (current.y.toDouble() / scaleY).roundToInt()
-            val radiusX = max(1, ceil(currentScaleX.toDouble() / scaleX).toInt() + 1)
-            val radiusY = max(1, ceil(currentScaleY.toDouble() / scaleY).toInt() + 1)
             var bestX = 0
             var bestY = 0
             var bestScore = zeroScore
@@ -177,6 +183,7 @@ internal object HdrFusion {
                 for (dx in centerX - radiusX..centerX + radiusX) {
                     val score = gridScore(
                         referenceGrid, frameGrid, gridWidth, gridHeight, dx, dy,
+                        marginX, marginY,
                     )
                     if (score + 1e-6 < bestScore) {
                         bestScore = score
@@ -279,11 +286,13 @@ internal object HdrFusion {
         height: Int,
         dx: Int,
         dy: Int,
+        marginX: Int = maxSearchRadius,
+        marginY: Int = maxSearchRadius,
     ): Double {
-        val startY = max(0, maxSearchRadius)
-        val endY = height - maxSearchRadius
-        val startX = max(0, maxSearchRadius)
-        val endX = width - maxSearchRadius
+        val startY = max(0, marginY)
+        val endY = height - marginY
+        val startX = max(0, marginX)
+        val endX = width - marginX
         if (startY >= endY || startX >= endX) return Double.POSITIVE_INFINITY
         if (startX + dx < 0 || endX - 1 + dx >= width ||
             startY + dy < 0 || endY - 1 + dy >= height
