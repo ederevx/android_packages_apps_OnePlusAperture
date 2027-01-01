@@ -49,7 +49,6 @@ data class ManualControls(
                 30L * 1_000_000_000L
 
             fun fromCamera(
-                isBackFacing: Boolean,
                 hasManualSensorCapability: Boolean,
                 supportsAeOff: Boolean,
                 hasRequiredRequestKeys: Boolean,
@@ -57,8 +56,7 @@ data class ManualControls(
                 exposureTimeRange: LongRange?,
                 maxFrameDurationNs: Long?,
             ): ExposureLimits? {
-                if (!isBackFacing ||
-                    !hasManualSensorCapability ||
+                if (!hasManualSensorCapability ||
                     !supportsAeOff ||
                     !hasRequiredRequestKeys
                 ) {

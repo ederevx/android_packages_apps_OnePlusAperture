@@ -78,7 +78,8 @@ class Camera private constructor(
         cameraInfo.exposureState.exposureCompensationRange.toClosedRange<Int>()
 
     private val hasManualSensorCapability =
-        cameraFacing == CameraFacing.BACK &&
+        (cameraFacing == CameraFacing.BACK ||
+                cameraFacing == CameraFacing.FRONT) &&
                 camera2CameraInfo.getCameraCharacteristic(
                     CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES
                 )?.contains(
@@ -412,7 +413,9 @@ class Camera private constructor(
     private fun readManualExposureLimits(
         requestKeys: Set<CaptureRequest.Key<*>>,
     ): ManualControls.ExposureLimits? {
-        if (cameraFacing != CameraFacing.BACK) {
+        if (cameraFacing != CameraFacing.BACK &&
+            cameraFacing != CameraFacing.FRONT
+        ) {
             return null
         }
 
@@ -440,7 +443,6 @@ class Camera private constructor(
         )
 
         return ManualControls.ExposureLimits.fromCamera(
-            isBackFacing = true,
             hasManualSensorCapability = hasManualSensorCapability,
             supportsAeOff = CameraMetadata.CONTROL_AE_MODE_OFF in aeModes,
             hasRequiredRequestKeys = requestKeys.containsAll(requiredKeys),

@@ -160,16 +160,106 @@ class ManualControlPresetsTest {
         assertTrue(limits.contains(first))
     }
 
-    private fun exposureLimits(
-        range: LongRange = 13_181L..48_369_980_540L,
-        maxDuration: Long = 48_370_072_800L,
-    ): ManualControls.ExposureLimits? =
-        ManualControls.ExposureLimits.fromCamera(
+    @Test
+    fun frontSensorUsesItsOwnIsoRange() {
+        val limits = requireNotNull(
+            exposureLimits(
+                sensitivityRange = 100..1600,
+                range = 13_841L..28_431_606_786L,
+                maxDuration = 28_431_704_400L,
+            ),
+        )
+
+        assertEquals(100..1600, limits.sensitivity)
+        assertTrue(limits.contains(ManualControls.Exposure(1600, 1_000_000_000L)))
+        assertFalse(limits.contains(ManualControls.Exposure(3200, 1_000_000_000L)))
+    }
+
+    @Test
+    fun frontSensorUpperEndpointIsNotRoundedToThirtySeconds() {
+        val limits = requireNotNull(
+            exposureLimits(
+                sensitivityRange = 100..1600,
+                range = 13_841L..28_431_606_786L,
+                maxDuration = 28_431_704_400L,
+            ),
+        )
+
+        assertEquals(62_500L..28_431_606_786L, limits.exposureTimeNs)
+        assertFalse(limits.contains(ManualControls.Exposure(400, 30_000_000_000L)))
+    }
+
+    @Test
+    fun missingAeOffRejectsExposure() {
+        assertNull(exposureLimits(supportsAeOff = false))
+    }
+
+    @Test
+    fun missingExposureRequestKeyRejectsExposure() {
+        assertNull(exposureLimits(hasRequiredRequestKeys = false))
+    }
+
+    @Test
+    fun missingManualSensorCapabilityRejectsExposure() {
+        assertNull(exposureLimits(hasManualSensorCapability = false))
+    }
+
+    @Test
+    fun fixedFocusDoesNotSuppressExposure() {
+        val exposure = exposureLimits()
+        val focus = ManualControls.FocusLimits.fromCamera(
             isBackFacing = true,
             hasManualSensorCapability = true,
-            supportsAeOff = true,
+            supportsAfOff = true,
             hasRequiredRequestKeys = true,
-            sensitivityRange = 100..3200,
+            isCalibrated = true,
+            minimumFocusDistance = 0f,
+        )
+
+        assertTrue(exposure != null)
+        assertNull(focus)
+    }
+
+    @Test
+    fun cameraSwitchDropsInvalidExposure() {
+        val frontLimits = ManualControls.Limits(
+            exposure = requireNotNull(
+                exposureLimits(
+                    sensitivityRange = 100..1600,
+                    range = 13_841L..28_431_606_786L,
+                    maxDuration = 28_431_704_400L,
+                ),
+            ),
+            whiteBalances = listOf(WhiteBalance.DAYLIGHT),
+        )
+        val rearSelection = ManualControls(
+            exposure = ManualControls.Exposure(3200, 30_000_000_000L),
+            whiteBalance = WhiteBalance.DAYLIGHT,
+        )
+
+        val reconciled = ManualControls.reconcile(
+            previousCameraId = "0",
+            newCameraId = "1",
+            controls = rearSelection,
+            limits = frontLimits,
+        )
+
+        assertNull(reconciled)
+    }
+
+    private fun exposureLimits(
+        sensitivityRange: IntRange = 100..3200,
+        range: LongRange = 13_181L..48_369_980_540L,
+        maxDuration: Long = 48_370_072_800L,
+        hasManualSensorCapability: Boolean = true,
+        supportsAeOff: Boolean = true,
+        hasRequiredRequestKeys: Boolean = true,
+    ): ManualControls.ExposureLimits? =
+        ManualControls.ExposureLimits.fromCamera(
+            hasManualSensorCapability = hasManualSensorCapability,
+            supportsAeOff = supportsAeOff,
+            hasRequiredRequestKeys = hasRequiredRequestKeys,
+            sensitivityRange = sensitivityRange,
             exposureTimeRange = range,
             maxFrameDurationNs = maxDuration,
         )
