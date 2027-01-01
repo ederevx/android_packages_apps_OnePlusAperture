@@ -45,6 +45,9 @@ struct ExecutionStats {
 struct ExecutionOptions {
     // Zero selects the runtime capacity.
     int32_t workerLimit = 0;
+    int32_t referenceIndex = -1;
+    const double* exposureRatios = nullptr;
+    int32_t exposureRatioCount = 0;
 #ifdef APERTURE_HDR_TEST_HOOKS
     int32_t failWorkerCreationAfter = -1;
     PhaseCallback onPhase = nullptr;

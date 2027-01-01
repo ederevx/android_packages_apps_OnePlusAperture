@@ -413,6 +413,76 @@ void InvalidArgumentsRejected() {
           aperture_hdr::FUSE_INVALID_ARGUMENT);
 }
 
+void ExplicitReferenceSelectsRequestedFrame() {
+    constexpr int kWidth = 512;
+    constexpr int kHeight = 384;
+    const std::vector<int32_t> reference =
+            TexturedReference(kWidth, kHeight);
+    const std::vector<int32_t> shifted =
+            ShiftedFrame(reference, kWidth, kHeight, 2, 1);
+    const int32_t* frames[] = {shifted.data(), reference.data()};
+    aperture_hdr::Offset offsets[2] = {{0, 0}, {0, 0}};
+    aperture_hdr::ExecutionOptions options;
+    options.referenceIndex = 0;
+    CHECK(aperture_hdr::EstimateOffsetsWithOptions(
+                  frames, 2, kWidth, kHeight, offsets, options) ==
+          aperture_hdr::FUSE_OK);
+    CHECK(offsets[0].x == 0 && offsets[0].y == 0);
+    CHECK(offsets[1].x == 2 && offsets[1].y == 1);
+}
+
+void InvalidExposureMetadataIsRejected() {
+    const int32_t frame[] = {static_cast<int32_t>(0xFF808080u)};
+    const int32_t* frames[] = {frame, frame};
+    int32_t out[1] = {0};
+    aperture_hdr::Offset offsets[2] = {};
+    const double valid[] = {1.0, 1.0};
+
+    aperture_hdr::ExecutionOptions invalidReference;
+    invalidReference.referenceIndex = 2;
+    CHECK(aperture_hdr::FuseWithOptions(
+                  frames, 2, 1, 1, out, nullptr, nullptr,
+                  invalidReference) == aperture_hdr::FUSE_INVALID_ARGUMENT);
+    CHECK(aperture_hdr::EstimateOffsetsWithOptions(
+                  frames, 2, 1, 1, offsets,
+                  invalidReference) == aperture_hdr::FUSE_INVALID_ARGUMENT);
+
+    aperture_hdr::ExecutionOptions wrongCount;
+    wrongCount.exposureRatios = valid;
+    wrongCount.exposureRatioCount = 1;
+    CHECK(aperture_hdr::FuseWithOptions(
+                  frames, 2, 1, 1, out, nullptr, nullptr,
+                  wrongCount) == aperture_hdr::FUSE_INVALID_ARGUMENT);
+
+    const double zero[] = {0.0, 1.0};
+    const double negative[] = {-1.0, 1.0};
+    const double nanValue[] = {NAN, 1.0};
+    const double infinite[] = {INFINITY, 1.0};
+    const double wrongReference[] = {1.0, 2.0};
+    const double* invalidRatios[] = {
+            zero, negative, nanValue, infinite, wrongReference,
+    };
+    for (const double* ratios : invalidRatios) {
+        aperture_hdr::ExecutionOptions options;
+        options.exposureRatios = ratios;
+        options.exposureRatioCount = 2;
+        CHECK(aperture_hdr::FuseWithOptions(
+                      frames, 2, 1, 1, out, nullptr, nullptr,
+                      options) == aperture_hdr::FUSE_INVALID_ARGUMENT);
+        CHECK(aperture_hdr::EstimateOffsetsWithOptions(
+                      frames, 2, 1, 1, offsets,
+                      options) == aperture_hdr::FUSE_INVALID_ARGUMENT);
+    }
+
+    aperture_hdr::ExecutionOptions validOptions;
+    validOptions.referenceIndex = 0;
+    validOptions.exposureRatios = valid;
+    validOptions.exposureRatioCount = 2;
+    CHECK(aperture_hdr::FuseWithOptions(
+                  frames, 2, 1, 1, out, nullptr, nullptr,
+                  validOptions) == aperture_hdr::FUSE_OK);
+}
+
 void CancellationCallbackInvokedAndNotCancelled() {
     constexpr int kWidth = 17;
     constexpr int kHeight = 13;
@@ -1127,6 +1197,10 @@ int main(int argc, char** argv) {
         {"fourFramesFuse", FourFramesFuse},
         {"oddDimensionsFuse", OddDimensionsFuse},
         {"invalidArgumentsRejected", InvalidArgumentsRejected},
+        {"explicitReferenceSelectsRequestedFrame",
+         ExplicitReferenceSelectsRequestedFrame},
+        {"invalidExposureMetadataIsRejected",
+         InvalidExposureMetadataIsRejected},
         {"cancellationCallbackInvokedAndNotCancelled",
          CancellationCallbackInvokedAndNotCancelled},
         {"serialAndParallelFusionAreIdentical",

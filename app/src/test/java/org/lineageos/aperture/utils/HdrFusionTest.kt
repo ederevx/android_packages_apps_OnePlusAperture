@@ -58,6 +58,56 @@ class HdrFusionTest {
     }
 
     @Test
+    fun rejectsInvalidReferenceIndex() {
+        assertIllegalArgument {
+            HdrFusion.fuse(listOf(IntArray(1), IntArray(1)), 1, 1, -1)
+        }
+        assertIllegalArgument {
+            HdrFusion.fuse(listOf(IntArray(1), IntArray(1)), 1, 1, 2)
+        }
+    }
+
+    @Test
+    fun rejectsInvalidExposureRatios() {
+        assertIllegalArgument {
+            HdrFusion.fuse(
+                listOf(IntArray(1), IntArray(1)),
+                1,
+                1,
+                0,
+                doubleArrayOf(1.0),
+            )
+        }
+        assertIllegalArgument {
+            HdrFusion.fuse(
+                listOf(IntArray(1), IntArray(1)),
+                1,
+                1,
+                0,
+                doubleArrayOf(0.0, 1.0),
+            )
+        }
+        assertIllegalArgument {
+            HdrFusion.fuse(
+                listOf(IntArray(1), IntArray(1)),
+                1,
+                1,
+                0,
+                doubleArrayOf(1.0, Double.NaN),
+            )
+        }
+        assertIllegalArgument {
+            HdrFusion.fuse(
+                listOf(IntArray(1), IntArray(1)),
+                1,
+                1,
+                0,
+                doubleArrayOf(2.0, 0.5),
+            )
+        }
+    }
+
+    @Test
     fun rejectsUnavailableNativeMultiFrameFusion() {
         assumeFalse(HdrFusion.isAvailable)
         try {

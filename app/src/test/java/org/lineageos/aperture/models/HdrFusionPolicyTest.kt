@@ -67,11 +67,16 @@ class HdrFusionPolicyTest {
             maxFrameDurationNs = 100_000_000L,
         )
         assertNotNull(plan)
-        assertEquals(3, plan!!.size)
-        assertEquals(listOf(2_500_000L, 10_000_000L, 40_000_000L), plan.map {
+        assertEquals(3, plan!!.exposures.size)
+        assertEquals(1, plan.referenceIndex)
+        assertEquals(
+            plan.exposures[1],
+            plan.reference,
+        )
+        assertEquals(listOf(2_500_000L, 10_000_000L, 40_000_000L), plan.exposures.map {
             it.exposureTimeNs
         })
-        assertTrue(plan.all { it.sensitivity == 320 })
+        assertTrue(plan.exposures.all { it.sensitivity == 320 })
     }
 
     @Test
@@ -84,10 +89,11 @@ class HdrFusionPolicyTest {
             maxFrameDurationNs = 500_000_000L,
         )
         assertNotNull(plan)
-        assertEquals(listOf(25_000_000L, 100_000_000L, 250_000_000L), plan!!.map {
+        assertEquals(listOf(25_000_000L, 100_000_000L, 250_000_000L), plan!!.exposures.map {
             it.exposureTimeNs
         })
-        assertTrue(plan.all { it.sensitivity == 800 })
+        assertEquals(1, plan.referenceIndex)
+        assertTrue(plan.exposures.all { it.sensitivity == 800 })
     }
 
     @Test
@@ -102,8 +108,9 @@ class HdrFusionPolicyTest {
         assertNotNull(plan)
         assertEquals(
             listOf(1_000_000L, 4_000_000L),
-            plan!!.map { it.exposureTimeNs },
+            plan!!.exposures.map { it.exposureTimeNs },
         )
+        assertEquals(0, plan.referenceIndex)
     }
 
     @Test
@@ -124,6 +131,73 @@ class HdrFusionPolicyTest {
                 exposureRangeNs = 2_000_000L..2_000_000L,
                 sensitivityRange = 100..800,
                 maxFrameDurationNs = 1_000_000_000L,
+            )
+        )
+    }
+
+    @Test
+    fun exposesReferenceAtUpperBoundWhenBrightExposureCollapses() {
+        val plan = HdrFusionPolicy.plan(
+            baseExposureTimeNs = 200_000_000L,
+            baseSensitivity = 400,
+            exposureRangeNs = 1_000_000L..150_000_000L,
+            sensitivityRange = 100..800,
+            maxFrameDurationNs = 250_000_000L,
+        )
+        assertNotNull(plan)
+        assertEquals(listOf(50_000_000L, 150_000_000L), plan!!.exposures.map {
+            it.exposureTimeNs
+        })
+        assertEquals(1, plan.referenceIndex)
+    }
+
+    @Test
+    fun computesEffectiveExposureRatiosWithMeasuredIso() {
+        val applied = listOf(
+            HdrFusionPolicy.Exposure(20_000_000L, 200),
+            HdrFusionPolicy.Exposure(40_000_000L, 200),
+            HdrFusionPolicy.Exposure(80_000_000L, 400),
+        )
+        val ratios = HdrFusionPolicy.exposureRatios(applied, 1)
+        assertNotNull(ratios)
+        assertEquals(0.5, ratios!![0], 1e-9)
+        assertEquals(1.0, ratios[1], 1e-9)
+        assertEquals(4.0, ratios[2], 1e-9)
+    }
+
+    @Test
+    fun rejectsInvalidExposureRatioInputs() {
+        val applied = listOf(
+            HdrFusionPolicy.Exposure(20_000_000L, 200),
+            HdrFusionPolicy.Exposure(40_000_000L, 200),
+        )
+        assertNull(HdrFusionPolicy.exposureRatios(applied, -1))
+        assertNull(HdrFusionPolicy.exposureRatios(applied, 2))
+        assertNull(
+            HdrFusionPolicy.exposureRatios(
+                listOf(
+                    HdrFusionPolicy.Exposure(0L, 200),
+                    HdrFusionPolicy.Exposure(40_000_000L, 200),
+                ),
+                1,
+            )
+        )
+        assertNull(
+            HdrFusionPolicy.exposureRatios(
+                listOf(
+                    HdrFusionPolicy.Exposure(20_000_000L, 200),
+                    HdrFusionPolicy.Exposure(20_000_000L, 200),
+                ),
+                0,
+            )
+        )
+        assertNull(
+            HdrFusionPolicy.exposureRatios(
+                listOf(
+                    HdrFusionPolicy.Exposure(20_000_000L, 200),
+                    HdrFusionPolicy.Exposure(40_000_000L, 0),
+                ),
+                0,
             )
         )
     }

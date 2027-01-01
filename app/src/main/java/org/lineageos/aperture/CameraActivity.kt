@@ -331,7 +331,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
 
     private data class HdrAcquisition(
         val orientation: Int,
-        val bracket: List<HdrFusionPolicy.Exposure>,
+        val bracket: HdrFusionPolicy.Bracket,
     )
 
     private data class DecodedHdrFrame(
@@ -2879,7 +2879,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
             val hdrSession = session ?: error("HDR session is unavailable")
             val fusionJob = currentCoroutineContext()[Job]
             val decoded = HdrBracketPipeline.collect<HdrFusionPolicy.Exposure, DecodedHdrFrame>(
-                exposures = bracket,
+                exposures = bracket.exposures,
                 capture = { exposure ->
                     ensureHdrOwned()
                     hdrSession.applyOptions(hdrSession.exposureOptions(exposure))
@@ -2887,7 +2887,12 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                     captureHdrFrame(hdrSession)
                 },
                 decode = { frameIndex, frameBytes, first ->
-                    decodeHdrFrame(frameIndex, frameBytes, first, bracket[frameIndex])
+                    decodeHdrFrame(
+                        frameIndex,
+                        frameBytes,
+                        first,
+                        bracket.exposures[frameIndex],
+                    )
                 },
                 onAcquisitionComplete = {
                     ensureHdrOwned()
@@ -2896,14 +2901,47 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                     session = null
                 },
             )
-            val appliedExposures = decoded.mapNotNull {
-                it.exposureTimeNs?.takeIf { value -> value > 0L }
-            }.toSet()
-            check(appliedExposures.size >= 2) {
-                "HDR bracket exposures were not distinct"
+            val referenceDecoded = decoded.getOrNull(bracket.referenceIndex)
+                ?: error("HDR reference frame is missing")
+            val referenceExposureTimeNs = referenceDecoded.exposureTimeNs
+                ?.takeIf { value -> value > 0L }
+                ?: error("HDR reference exposure metadata is missing")
+            val referenceSensitivity = referenceDecoded.sensitivity
+                .takeIf { value -> value > 0 }
+                ?: error("HDR reference sensitivity metadata is missing")
+            val usableIndices = decoded.indices.filter { index ->
+                if (index == bracket.referenceIndex) return@filter true
+                val frame = decoded[index]
+                frame.exposureTimeNs?.let { it > 0L } == true &&
+                    frame.sensitivity > 0
             }
-            val firstFrame = decoded.first()
-            val frames = decoded.map { it.pixels }
+            check(usableIndices.size >= 2) {
+                "HDR bracket has fewer than two usable frames"
+            }
+            val referenceIndex = usableIndices.indexOf(bracket.referenceIndex)
+            check(referenceIndex >= 0) {
+                "HDR reference frame is not usable"
+            }
+            val appliedExposures = usableIndices.map { index ->
+                HdrFusionPolicy.Exposure(
+                    if (index == bracket.referenceIndex) {
+                        referenceExposureTimeNs
+                    } else {
+                        decoded[index].exposureTimeNs!!
+                    },
+                    if (index == bracket.referenceIndex) {
+                        referenceSensitivity
+                    } else {
+                        decoded[index].sensitivity
+                    },
+                )
+            }
+            val exposureRatios = HdrFusionPolicy.exposureRatios(
+                appliedExposures,
+                referenceIndex,
+            ) ?: error("Unable to derive HDR exposure metadata")
+            val frames = usableIndices.map { index -> decoded[index].pixels }
+            val firstFrame = decoded[usableIndices.first()]
             val frameWidth = firstFrame.width
             val frameHeight = firstFrame.height
             val jpegBytes = withContext(Dispatchers.Default) {
@@ -2913,6 +2951,8 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                         frames,
                         frameWidth,
                         frameHeight,
+                        referenceIndex,
+                        exposureRatios,
                         isCancelled = { fusionJob?.isActive == false },
                     )
                 } catch (e: InterruptedException) {

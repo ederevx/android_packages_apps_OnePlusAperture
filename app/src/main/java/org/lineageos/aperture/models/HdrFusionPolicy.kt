@@ -5,6 +5,7 @@
 
 package org.lineageos.aperture.models
 
+import kotlin.math.abs
 import kotlin.math.pow
 
 /**
@@ -33,6 +34,14 @@ internal object HdrFusionPolicy {
         val sensitivity: Int,
     )
 
+    data class Bracket(
+        val exposures: List<Exposure>,
+        val referenceIndex: Int,
+    ) {
+        val reference: Exposure
+            get() = exposures[referenceIndex]
+    }
+
     fun supportsPhotoHdr(inputs: Inputs): Boolean =
         inputs.nativeAvailable &&
             inputs.cameraMode == CameraMode.PHOTO &&
@@ -59,7 +68,7 @@ internal object HdrFusionPolicy {
         sensitivityRange: IntRange,
         maxFrameDurationNs: Long,
         maxBracketExposureNs: Long = HdrProcessingConfig.MAX_BRACKET_EXPOSURE_NS,
-    ): List<Exposure>? {
+    ): Bracket? {
         if (baseExposureTimeNs <= 0L || maxFrameDurationNs <= 0L) {
             return null
         }
@@ -70,10 +79,44 @@ internal object HdrFusionPolicy {
             return null
         }
 
+        val reference = Exposure(
+            baseExposureTimeNs.coerceIn(lower, upper),
+            sensitivity,
+        )
+
         val exposures = HdrProcessingConfig.NOMINAL_EV_OFFSETS.map { ev ->
             val scaled = (baseExposureTimeNs.toDouble() * 2.0.pow(ev)).toLong()
             Exposure(scaled.coerceIn(lower, upper), sensitivity)
-        }.distinct()
-        return exposures.takeIf { it.size >= 2 }?.sortedBy { it.exposureTimeNs }
+        }.distinct().sortedBy { it.exposureTimeNs }
+
+        if (exposures.size < 2) return null
+
+        val referenceIndex = exposures.indexOf(reference)
+        if (referenceIndex < 0) return null
+
+        return Bracket(exposures, referenceIndex)
+    }
+
+    fun exposureRatios(
+        applied: List<Exposure>,
+        referenceIndex: Int,
+    ): DoubleArray? {
+        if (referenceIndex !in applied.indices) return null
+        if (applied.any { it.exposureTimeNs <= 0L || it.sensitivity <= 0 }) {
+            return null
+        }
+        val reference = applied[referenceIndex]
+        val denominator =
+            reference.exposureTimeNs.toDouble() * reference.sensitivity.toDouble()
+        if (denominator <= 0.0) return null
+        val ratios = DoubleArray(applied.size) { index ->
+            val exposure = applied[index]
+            exposure.exposureTimeNs.toDouble() *
+                exposure.sensitivity.toDouble() / denominator
+        }
+        if (ratios.any { !it.isFinite() || it <= 0.0 }) return null
+        if (abs(ratios[referenceIndex] - 1.0) >= 1e-6) return null
+        if (ratios.distinct().size < 2) return null
+        return ratios
     }
 }

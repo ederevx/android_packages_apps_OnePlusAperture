@@ -5,6 +5,7 @@
 
 package org.lineageos.aperture.utils
 
+import kotlin.math.abs
 import java.util.function.BooleanSupplier
 
 /**
@@ -27,6 +28,8 @@ internal object HdrFusion {
         frames: List<IntArray>,
         width: Int,
         height: Int,
+        referenceIndex: Int = frames.size / 2,
+        exposureRatios: DoubleArray? = null,
         isCancelled: () -> Boolean = { false },
     ): IntArray {
         require(width > 0 && height > 0) { "Frame dimensions must be positive" }
@@ -40,6 +43,20 @@ internal object HdrFusion {
                 "Frame dimensions do not match"
             }
         }
+        require(referenceIndex in frames.indices) {
+            "HDR reference index is out of range"
+        }
+        exposureRatios?.let { ratios ->
+            require(ratios.size == frames.size) {
+                "HDR exposure ratios do not match the frame count"
+            }
+            require(ratios.all { it.isFinite() && it > 0.0 }) {
+                "HDR exposure ratios must be finite and positive"
+            }
+            require(abs(ratios[referenceIndex] - 1.0) < 1e-6) {
+                "HDR reference exposure ratio must be one"
+            }
+        }
         if (frames.size == 1) {
             return frames[0].copyOf()
         }
@@ -51,6 +68,8 @@ internal object HdrFusion {
             frames.toTypedArray(),
             width,
             height,
+            referenceIndex,
+            exposureRatios,
             BooleanSupplier { isCancelled() },
         )
     }
@@ -59,6 +78,8 @@ internal object HdrFusion {
         frames: Array<IntArray>,
         width: Int,
         height: Int,
+        referenceIndex: Int,
+        exposureRatios: DoubleArray?,
         isCancelled: BooleanSupplier,
     ): IntArray
 }

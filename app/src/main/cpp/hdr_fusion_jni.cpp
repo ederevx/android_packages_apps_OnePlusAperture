@@ -7,6 +7,7 @@
 
 #include <jni.h>
 #include <limits.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
 
@@ -51,7 +52,8 @@ void ThrowByName(JNIEnv* env, const char* className, const char* message) {
 extern "C" JNIEXPORT jintArray JNICALL
 Java_org_lineageos_aperture_utils_HdrFusion_nativeFuse(
         JNIEnv* env, jobject /* thiz */, jobjectArray javaFrames,
-        jint width, jint height, jobject javaSupplier) {
+        jint width, jint height, jint referenceIndex,
+        jdoubleArray javaExposureRatios, jobject javaSupplier) {
     if (env == nullptr) {
         return nullptr;
     }
@@ -74,6 +76,47 @@ Java_org_lineageos_aperture_utils_HdrFusion_nativeFuse(
         return nullptr;
     }
     const jint pixelCount = static_cast<jint>(pixelCount64);
+    if (referenceIndex < 0 || referenceIndex >= frameCount) {
+        ThrowByName(env, "java/lang/IllegalArgumentException",
+                    "HDR reference index is out of range");
+        return nullptr;
+    }
+    double* exposureRatios = nullptr;
+    if (javaExposureRatios != nullptr) {
+        const jsize ratioCount = env->GetArrayLength(javaExposureRatios);
+        if (ratioCount != frameCount) {
+            ThrowByName(env, "java/lang/IllegalArgumentException",
+                        "HDR exposure ratios do not match the frame count");
+            return nullptr;
+        }
+        exposureRatios = static_cast<double*>(
+                malloc(static_cast<size_t>(ratioCount) * sizeof(double)));
+        if (exposureRatios == nullptr) {
+            ThrowByName(env, "java/lang/OutOfMemoryError",
+                        "Unable to allocate HDR exposure metadata");
+            return nullptr;
+        }
+        env->GetDoubleArrayRegion(javaExposureRatios, 0, ratioCount,
+                                  exposureRatios);
+        if (env->ExceptionCheck()) {
+            free(exposureRatios);
+            return nullptr;
+        }
+        for (jsize i = 0; i < ratioCount; ++i) {
+            if (!isfinite(exposureRatios[i]) || exposureRatios[i] <= 0.0) {
+                free(exposureRatios);
+                ThrowByName(env, "java/lang/IllegalArgumentException",
+                            "HDR exposure ratios must be finite and positive");
+                return nullptr;
+            }
+        }
+        if (fabs(exposureRatios[referenceIndex] - 1.0) >= 1e-6) {
+            free(exposureRatios);
+            ThrowByName(env, "java/lang/IllegalArgumentException",
+                        "HDR reference exposure ratio must be one");
+            return nullptr;
+        }
+    }
 
     jclass intArrayClass = env->FindClass("[I");
     if (intArrayClass == nullptr) {
@@ -187,12 +230,18 @@ Java_org_lineageos_aperture_utils_HdrFusion_nativeFuse(
         env->DeleteLocalRef(supplierClass);
     }
 
-    const aperture_hdr::FuseStatus status = aperture_hdr::Fuse(
+    aperture_hdr::ExecutionOptions options;
+    options.referenceIndex = referenceIndex;
+    options.exposureRatios = exposureRatios;
+    options.exposureRatioCount = javaExposureRatios != nullptr ? frameCount : 0;
+    const aperture_hdr::FuseStatus status = aperture_hdr::FuseWithOptions(
             framePointers, frameCount, width, height, nativeOutput,
             hasSupplier ? &JniIsCancelled : nullptr,
-            hasSupplier ? &cancelContext : nullptr);
+            hasSupplier ? &cancelContext : nullptr,
+            options);
     free(storage);
     free(framePointers);
+    free(exposureRatios);
 
     if (cancelContext.failed) {
         free(nativeOutput);

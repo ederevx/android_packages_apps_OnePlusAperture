@@ -34,6 +34,42 @@ inline bool IsCancelled(CancelCallback callback, void* context) {
     return callback != nullptr && callback(context);
 }
 
+bool ValidateExposureOptions(const ExecutionOptions& options,
+                             int32_t frameCount,
+                             int32_t* referenceIndex) {
+    if (frameCount < 1) {
+        return false;
+    }
+    if (options.referenceIndex < -1 ||
+        options.referenceIndex >= frameCount) {
+        return false;
+    }
+    const int32_t resolved = options.referenceIndex == -1
+            ? frameCount / 2
+            : options.referenceIndex;
+    if (resolved < 0 || resolved >= frameCount) {
+        return false;
+    }
+    if (options.exposureRatios != nullptr) {
+        if (options.exposureRatioCount != frameCount) {
+            return false;
+        }
+        for (int32_t i = 0; i < frameCount; ++i) {
+            const double ratio = options.exposureRatios[i];
+            if (!isfinite(ratio) || ratio <= 0.0) {
+                return false;
+            }
+        }
+        if (fabs(options.exposureRatios[resolved] - 1.0) >= 1e-6) {
+            return false;
+        }
+    } else if (options.exposureRatioCount != 0) {
+        return false;
+    }
+    *referenceIndex = resolved;
+    return true;
+}
+
 #ifdef APERTURE_HDR_TEST_HOOKS
 void ReportPhase(const ExecutionOptions& options, int32_t phase) {
     if (options.onPhase != nullptr) {
@@ -423,11 +459,15 @@ FuseStatus RefineOffset(const int32_t* reference, const int32_t* frame,
 FuseStatus EstimateOffsetsInternal(const int32_t* const* frames,
                                    int32_t frameCount, int32_t width,
                                    int32_t height, Offset* offsets,
+                                   int32_t referenceIndex,
                                    const ExecutionOptions& options,
                                    CancelCallback cancel, void* cancelContext,
                                    FusionWorkers* workers) {
     if (frames == nullptr || offsets == nullptr || frameCount < 1 ||
         width <= 0 || height <= 0) {
+        return FUSE_INVALID_ARGUMENT;
+    }
+    if (referenceIndex < 0 || referenceIndex >= frameCount) {
         return FUSE_INVALID_ARGUMENT;
     }
     const int64_t pixelCount64 =
@@ -463,7 +503,6 @@ FuseStatus EstimateOffsetsInternal(const int32_t* const* frames,
         return FUSE_OUT_OF_MEMORY;
     }
 
-    const int32_t referenceIndex = frameCount / 2;
     float* referenceGrid = static_cast<float*>(
             malloc(static_cast<size_t>(gridPixels) * sizeof(float)));
     if (referenceGrid == nullptr) {
@@ -626,10 +665,14 @@ FuseStatus EstimateOffsetsWithOptions(
         width <= 0 || height <= 0) {
         return FUSE_INVALID_ARGUMENT;
     }
+    int32_t referenceIndex = 0;
+    if (!ValidateExposureOptions(options, frameCount, &referenceIndex)) {
+        return FUSE_INVALID_ARGUMENT;
+    }
     if (frameCount < 2) {
         return EstimateOffsetsInternal(frames, frameCount, width, height,
-                                       offsets, options, nullptr, nullptr,
-                                       nullptr);
+                                       offsets, referenceIndex, options,
+                                       nullptr, nullptr, nullptr);
     }
     const int32_t workerCount = ResolveWorkerCount(
             options.workerLimit, IMin(height, kSearchColumns));
@@ -639,8 +682,8 @@ FuseStatus EstimateOffsetsWithOptions(
     FusionWorkers workers(workerCount);
 #endif
     return EstimateOffsetsInternal(frames, frameCount, width, height,
-                                   offsets, options, nullptr, nullptr,
-                                   &workers);
+                                   offsets, referenceIndex, options,
+                                   nullptr, nullptr, &workers);
 }
 
 FuseStatus Fuse(const int32_t* const* frames, int32_t frameCount,
@@ -659,6 +702,10 @@ FuseStatus FuseWithOptions(const int32_t* const* frames, int32_t frameCount,
         return FUSE_INVALID_ARGUMENT;
     }
     if (options.workerLimit < 0) {
+        return FUSE_INVALID_ARGUMENT;
+    }
+    int32_t referenceIndex = 0;
+    if (!ValidateExposureOptions(options, frameCount, &referenceIndex)) {
         return FUSE_INVALID_ARGUMENT;
     }
     const int64_t pixelCount64 =
@@ -709,7 +756,7 @@ FuseStatus FuseWithOptions(const int32_t* const* frames, int32_t frameCount,
     FusionWorkers workers(workerCount);
 #endif
     FuseStatus status = EstimateOffsetsInternal(
-            frames, frameCount, width, height, offsets,
+            frames, frameCount, width, height, offsets, referenceIndex,
             options, isCancelled, cancelContext, &workers);
 #ifdef APERTURE_HDR_TEST_HOOKS
     if (stats != nullptr) {
@@ -740,7 +787,7 @@ FuseStatus FuseWithOptions(const int32_t* const* frames, int32_t frameCount,
         FusionRows rows{
                 frames,
                 offsets,
-                frames[frameCount / 2],
+                frames[referenceIndex],
                 frameCount,
                 width,
                 height,
