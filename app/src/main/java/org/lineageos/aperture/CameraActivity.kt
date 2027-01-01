@@ -13,7 +13,9 @@ import android.content.ClipData
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.res.ColorStateList
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
 import android.graphics.Color
 import android.graphics.Rect
 import android.graphics.Typeface
@@ -69,6 +71,7 @@ import androidx.camera.view.CameraController
 import androidx.camera.view.PreviewView
 import androidx.camera.view.ScreenFlashView
 import androidx.camera.viewfinder.core.ZoomGestureDetector
+import androidx.exifinterface.media.ExifInterface
 import androidx.cardview.widget.CardView
 import androidx.constraintlayout.widget.ConstraintLayout
 import androidx.core.content.ContextCompat
@@ -101,6 +104,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
@@ -146,6 +150,8 @@ import org.lineageos.aperture.models.FlashMode
 import org.lineageos.aperture.models.GestureAction
 import org.lineageos.aperture.models.GridMode
 import org.lineageos.aperture.models.HardwareKey
+import org.lineageos.aperture.models.HdrFusionPolicy
+import org.lineageos.aperture.models.HdrProcessingConfig
 import org.lineageos.aperture.models.ManualControlPresets
 import org.lineageos.aperture.models.ManualControls
 import org.lineageos.aperture.models.ManualExposurePolicy
@@ -182,15 +188,23 @@ import org.lineageos.aperture.ui.views.PreviewBlurView
 import org.lineageos.aperture.ui.views.VerticalSlider
 import org.lineageos.aperture.utils.ExifUtils
 import org.lineageos.aperture.utils.GoogleLensUtils
+import org.lineageos.aperture.utils.HdrFusion
+import org.lineageos.aperture.utils.HdrPhotoCaptureHandler
+import org.lineageos.aperture.utils.HdrPhotoRequest
+import org.lineageos.aperture.utils.HdrPhotoSession
 import org.lineageos.aperture.utils.ManualPhotoCaptureHandler
 import org.lineageos.aperture.utils.ManualPhotoRequest
 import org.lineageos.aperture.utils.ManualPhotoSession
 import org.lineageos.aperture.utils.PermissionsManager
 import org.lineageos.aperture.utils.ShortcutsUtils
 import org.lineageos.aperture.utils.SlowMotionSession
+import org.lineageos.aperture.utils.StorageUtils
 import org.lineageos.aperture.utils.TimeUtils
+import org.lineageos.aperture.utils.exposureOptions
+import org.lineageos.aperture.utils.whiteBalanceLockOptions
 import org.lineageos.aperture.viewmodels.CameraViewModel
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.FileNotFoundException
 import java.io.InputStream
 import java.util.Locale
@@ -233,6 +247,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
     }
     private val micButton by lazy { findViewById<Button>(R.id.micButton) }
     private val photoUltraHdrButton by lazy { findViewById<Button>(R.id.photoUltraHdrButton) }
+    private val photoHdrButton by lazy { findViewById<Button>(R.id.photoHdrButton) }
     private val previewBlurView by lazy { findViewById<PreviewBlurView>(R.id.previewBlurView) }
     private val proButton by lazy { findViewById<ImageButton>(R.id.proButton) }
     private val proChevron by lazy { findViewById<ImageView>(R.id.proChevron) }
@@ -282,6 +297,8 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
     private val bindingRestart = MutableStateFlow(0)
     private var manualPhotoJob: Job? = null
     private var manualPhotoCaptureHandler: ManualPhotoCaptureHandler? = null
+    private var hdrPhotoJob: Job? = null
+    private var hdrPhotoCaptureHandler: HdrPhotoCaptureHandler? = null
     private data class PendingPhotoZoom(
         val cameraId: String,
         val ratio: Float,
@@ -294,6 +311,14 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
     )
     private var pendingManualRelease: PendingManualRelease? = null
     private val manualPhotoReleasePolicy = ManualPhotoReleasePolicy()
+
+    private data class PendingHdrRelease(
+        val revision: Long,
+        val provider: androidx.camera.lifecycle.ProcessCameraProvider,
+        val session: HdrPhotoSession,
+    )
+    private var pendingHdrRelease: PendingHdrRelease? = null
+    private val hdrPhotoReleasePolicy = ManualPhotoReleasePolicy()
 
     private data class ManualToolbarSnapshot(
         val cameraMode: CameraMode,
@@ -524,6 +549,9 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
             manualPhotoReleasePolicy.captureInheritedRevision(
                 viewModel.manualPhotoOwnershipRevision()
             )
+            hdrPhotoReleasePolicy.captureInheritedRevision(
+                viewModel.hdrPhotoOwnershipRevision()
+            )
         }
         setupManualToolbar()
 
@@ -538,6 +566,19 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
             }
         }.also {
             manualPhotoCaptureHandler = it
+        }
+
+        viewModel.hdrPhotoCaptureHandler = HdrPhotoCaptureHandler { request ->
+            if (hdrPhotoJob?.isActive == true) {
+                false
+            } else {
+                hdrPhotoJob = lifecycleScope.launch {
+                    executeHdrPhotoCapture(request)
+                }
+                true
+            }
+        }.also {
+            hdrPhotoCaptureHandler = it
         }
 
         onBackPressedDispatcher.addCallback(this, slowMotionBackCallback)
@@ -688,6 +729,9 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         }
         photoUltraHdrButton.setOnClickListener {
             viewModel.togglePhotoUltraHdr()
+        }
+        photoHdrButton.setOnClickListener {
+            viewModel.togglePhotoHdr()
         }
         gridButton.setOnClickListener {
             if (!viewModel.isSlowMotionOwned ||
@@ -979,6 +1023,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
             viewModel.interruptSlowMotion()
         }
         manualPhotoJob?.cancel()
+        hdrPhotoJob?.cancel()
         slowMotionBackCallback.isEnabled = false
         optionsToolbarBackCallback.isEnabled = false
         super.onStop()
@@ -989,6 +1034,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         viewModel.setSlowMotionLaunchAllowed(isSlowMotionLaunchAllowed())
         lifecycleScope.launch {
             retryManualPhotoRelease()
+            retryHdrPhotoRelease()
         }
     }
 
@@ -998,9 +1044,18 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                 viewModel.manualPhotoCaptureHandler = null
             }
         }
+        hdrPhotoCaptureHandler?.let { handler ->
+            if (viewModel.hdrPhotoCaptureHandler === handler) {
+                viewModel.hdrPhotoCaptureHandler = null
+            }
+        }
         pendingManualRelease?.let { pending ->
             pendingManualRelease = null
             finishManualPhotoRelease(pending.revision)
+        }
+        pendingHdrRelease?.let { pending ->
+            pendingHdrRelease = null
+            finishHdrPhotoRelease(pending.revision)
         }
         // Detach CameraController from ScreenFlashView
         screenFlashView.setController(null)
@@ -1895,6 +1950,37 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
 
         launch {
             combine(
+                viewModel.photoHdrUiState,
+                displayedCameraMode,
+            ) { state, mode -> state to mode }.collectLatest { (state, mode) ->
+                val visible = mode == CameraMode.PHOTO && state.visible
+                photoHdrButton.isVisible = visible
+                photoHdrButton.isEnabled = visible && state.enabled
+                if (!visible) {
+                    return@collectLatest
+                }
+
+                photoHdrButton.setCompoundDrawablesWithIntrinsicBounds(
+                    0,
+                    if (state.selected) R.drawable.ic_hdr_on else R.drawable.ic_hdr_off,
+                    0,
+                    0,
+                )
+                photoHdrButton.setText(
+                    if (state.selected) R.string.photo_hdr_on else R.string.photo_hdr_off
+                )
+                photoHdrButton.contentDescription = getString(
+                    if (state.selected) {
+                        R.string.photo_hdr_on_description
+                    } else {
+                        R.string.photo_hdr_off_description
+                    }
+                )
+            }
+        }
+
+        launch {
+            combine(
                 displayedCameraMode,
                 viewModel.isPhotoEffectButtonVisible,
             ) { mode, available ->
@@ -2498,6 +2584,453 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                 screenFlashView.setScreenFlashWindow(window)
                 viewFinder.controller = viewModel.cameraController
             }
+        }
+    }
+
+    private suspend fun executeHdrPhotoCapture(request: HdrPhotoRequest) {
+        var provider: androidx.camera.lifecycle.ProcessCameraProvider? = null
+        var session: HdrPhotoSession? = null
+        var ownershipStarted = false
+        var ordinaryDetached = false
+        var callbackStarted = false
+        var callbackFinished = false
+
+        fun forwardError(exception: ImageCaptureException) {
+            if (!callbackFinished) {
+                callbackFinished = true
+                try {
+                    request.callback.onError(exception)
+                } catch (e: Exception) {
+                    Log.w(LOG_TAG, "HDR photo error callback failed", e)
+                }
+            }
+        }
+
+        fun forwardSaved(output: ImageCapture.OutputFileResults) {
+            if (!callbackFinished) {
+                callbackFinished = true
+                try {
+                    request.callback.onImageSaved(output)
+                } catch (e: Exception) {
+                    Log.w(LOG_TAG, "HDR photo saved callback failed", e)
+                }
+            }
+        }
+
+        fun ensureStarted() {
+            if (!callbackStarted) {
+                callbackStarted = true
+                try {
+                    request.callback.onCaptureStarted()
+                } catch (e: Exception) {
+                    Log.w(LOG_TAG, "HDR photo capture-start callback failed", e)
+                }
+            }
+        }
+
+        if (!viewModel.beginHdrPhotoOwnership(request)) {
+            forwardError(
+                ImageCaptureException(
+                    ImageCapture.ERROR_CAPTURE_FAILED,
+                    "HDR photo request is no longer current",
+                    null,
+                )
+            )
+            viewModel.abortUnstartedHdrPhotoCapture()
+            return
+        }
+        ownershipStarted = true
+
+        try {
+            val resolvedProvider = withContext(Dispatchers.IO) {
+                viewModel.getCameraProvider()
+            }
+            provider = resolvedProvider
+
+            if (!viewModel.hasHdrPhotoOwnership(request.requestRevision)) {
+                error("HDR photo ownership was lost")
+            }
+
+            val viewPort = viewFinder.viewPort ?: error("Viewfinder viewport is unavailable")
+            val targetRotation = captureRotation(request.rotation)
+
+            try {
+                if (viewModel.cameraController.flashMode == FlashMode.TORCH) {
+                    viewModel.cameraController.enableTorch(false).await()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(LOG_TAG, "Unable to disable torch for HDR photo", e)
+            }
+
+            if (!viewModel.hasHdrPhotoOwnership(request.requestRevision)) {
+                error("HDR photo ownership was lost")
+            }
+
+            request.zoomRatio?.let {
+                pendingOrdinaryZoom = PendingPhotoZoom(
+                    request.configuration.camera.cameraId,
+                    it,
+                )
+            }
+            ordinaryDetached = true
+            screenFlashView.setController(null)
+            viewFinder.controller = null
+            viewModel.cameraController.unbind()
+
+            val hdrSession = HdrPhotoSession.create(
+                request.configuration,
+                targetRotation,
+            )
+            session = hdrSession
+            hdrSession.attachPreview(viewFinder.surfaceProvider)
+            val camera = hdrSession.bind(
+                resolvedProvider,
+                this,
+                request.configuration.camera.cameraSelector,
+                viewPort,
+            )
+
+            request.zoomRatio?.let { ratio ->
+                try {
+                    camera.cameraControl.setZoomRatio(ratio).await()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    throw IllegalStateException("Unable to restore zoom for HDR photo", e)
+                }
+            }
+
+            ensureStarted()
+
+            val meterBytes = captureHdrFrame(hdrSession)
+            if (!viewModel.hasHdrPhotoOwnership(request.requestRevision)) {
+                error("HDR photo ownership was lost")
+            }
+            hdrSession.applyOptions(hdrSession.whiteBalanceLockOptions())
+            val lockedMeterBytes = captureHdrFrame(hdrSession)
+            val exif = ExifInterface(lockedMeterBytes.inputStream())
+            val outputOrientation = exif.getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL,
+            )
+            val baseExposureTimeNs = parseExposureTimeNs(
+                exif.getAttribute(ExifInterface.TAG_EXPOSURE_TIME)
+            ) ?: error("Unable to read metering exposure time")
+            val baseSensitivity = exif.getAttributeInt(
+                ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY,
+                0,
+            ).takeIf { it > 0 } ?: error("Missing metering sensitivity")
+            val limits = request.configuration.camera.manualExposureLimits
+                ?: error("Manual exposure limits are unavailable")
+            val bracket = HdrFusionPolicy.plan(
+                baseExposureTimeNs = baseExposureTimeNs,
+                baseSensitivity = baseSensitivity,
+                exposureRangeNs = limits.exposureTimeNs,
+                sensitivityRange = limits.sensitivity,
+                maxFrameDurationNs = limits.maxFrameDurationNs,
+            ) ?: error("Unable to plan HDR exposure bracket")
+
+            val bracketBytes = ArrayList<ByteArray>(bracket.size)
+            for (exposure in bracket) {
+                if (!viewModel.hasHdrPhotoOwnership(request.requestRevision)) {
+                    error("HDR photo ownership was lost")
+                }
+                hdrSession.applyOptions(hdrSession.exposureOptions(exposure))
+                bracketBytes.add(captureHdrFrame(hdrSession))
+            }
+
+            val fusionJob = currentCoroutineContext()[Job]
+            val jpegBytes = withContext(Dispatchers.Default) {
+                val sampleSize = calculateHdrSampleSize(bracketBytes.first())
+                val frames = ArrayList<IntArray>(bracketBytes.size)
+                var frameWidth = 0
+                var frameHeight = 0
+                val appliedExposures = HashSet<Long>()
+                for ((frameIndex, frameBytes) in bracketBytes.withIndex()) {
+                    val frameExif = ExifInterface(frameBytes.inputStream())
+                    val appliedExposure = parseExposureTimeNs(
+                        frameExif.getAttribute(ExifInterface.TAG_EXPOSURE_TIME)
+                    )
+                    val appliedIso = frameExif.getAttributeInt(
+                        ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY,
+                        0,
+                    )
+                    Log.d(
+                        LOG_TAG,
+                        "HDR bracket frame $frameIndex: exposure=$appliedExposure iso=$appliedIso " +
+                            "planned=${bracket[frameIndex].exposureTimeNs}/" +
+                            bracket[frameIndex].sensitivity,
+                    )
+                    appliedExposure?.let { appliedExposures.add(it) }
+                    val options = BitmapFactory.Options().apply {
+                        inSampleSize = sampleSize
+                    }
+                    val bitmap = BitmapFactory.decodeByteArray(
+                        frameBytes, 0, frameBytes.size, options,
+                    ) ?: error("Unable to decode HDR bracket frame")
+                    try {
+                        if (frameWidth == 0) {
+                            frameWidth = bitmap.width
+                            frameHeight = bitmap.height
+                        } else if (bitmap.width != frameWidth || bitmap.height != frameHeight) {
+                            error("HDR bracket frame dimensions changed")
+                        }
+                        val pixels = IntArray(bitmap.width * bitmap.height)
+                        bitmap.getPixels(
+                            pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height,
+                        )
+                        frames.add(pixels)
+                    } finally {
+                        bitmap.recycle()
+                    }
+                }
+
+                if (appliedExposures.size < 2) {
+                    error("HDR bracket exposures were not distinct")
+                }
+
+                val fused = try {
+                    HdrFusion.fuse(
+                        frames,
+                        frameWidth,
+                        frameHeight,
+                        isCancelled = { fusionJob?.isActive == false },
+                    )
+                } catch (e: InterruptedException) {
+                    throw CancellationException("HDR fusion cancelled", e)
+                }
+                val fusedBitmap = Bitmap.createBitmap(
+                    fused,
+                    frameWidth,
+                    frameHeight,
+                    Bitmap.Config.ARGB_8888,
+                )
+                val orientedBitmap = applyExifOrientation(fusedBitmap, outputOrientation)
+                val jpegStream = ByteArrayOutputStream()
+                try {
+                    if (!orientedBitmap.compress(
+                            Bitmap.CompressFormat.JPEG,
+                            HdrProcessingConfig.JPEG_QUALITY,
+                            jpegStream,
+                        )
+                    ) {
+                        error("Unable to encode fused HDR photo")
+                    }
+                } finally {
+                    orientedBitmap.recycle()
+                }
+                jpegStream.toByteArray()
+            }
+            currentCoroutineContext().ensureActive()
+            withContext(NonCancellable) {
+                val savedUri = withContext(Dispatchers.IO) {
+                    StorageUtils.savePhotoJpeg(
+                        applicationContext.contentResolver,
+                        jpegBytes,
+                        request.timestamp,
+                        request.location,
+                    )
+                } ?: error("Unable to save fused HDR photo")
+                forwardSaved(ImageCapture.OutputFileResults(savedUri))
+            }
+        } catch (e: CancellationException) {
+            Log.w(LOG_TAG, "HDR photo capture interrupted", e)
+            if (!callbackFinished) {
+                forwardError(
+                    ImageCaptureException(
+                        ImageCapture.ERROR_CAMERA_CLOSED,
+                        "HDR photo capture interrupted",
+                        e,
+                    )
+                )
+            }
+            throw e
+        } catch (e: Exception) {
+            Log.w(LOG_TAG, "HDR photo capture failed", e)
+            forwardError(
+                ImageCaptureException(
+                    ImageCapture.ERROR_CAPTURE_FAILED,
+                    "HDR photo capture failed",
+                    e,
+                )
+            )
+        } finally {
+            var released = true
+            try {
+                val currentSession = session
+                if (currentSession != null) {
+                    try {
+                        currentSession.clearPreviewSurfaceProvider()
+                    } catch (e: Exception) {
+                        Log.w(LOG_TAG, "Unable to clear HDR preview provider", e)
+                    }
+                    provider?.let { currentProvider ->
+                        released = withContext(NonCancellable) {
+                            currentSession.unbind(currentProvider)
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(LOG_TAG, "Unable to release HDR photo session", e)
+                released = false
+            } finally {
+                try {
+                    if (released && ordinaryDetached) {
+                        restoreOrdinaryPhotoPreview()
+                    }
+                } catch (e: Exception) {
+                    Log.w(LOG_TAG, "Unable to restore ordinary preview after HDR photo", e)
+                } finally {
+                    if (ownershipStarted) {
+                        if (released) {
+                            finishHdrPhotoRelease(request.requestRevision)
+                        } else {
+                            val currentProvider = provider
+                            val currentSession = session
+                            if (currentProvider != null && currentSession != null) {
+                                hdrPhotoReleasePolicy.recordFailedRelease(
+                                    request.requestRevision,
+                                )
+                                pendingHdrRelease = PendingHdrRelease(
+                                    request.requestRevision,
+                                    currentProvider,
+                                    currentSession,
+                                )
+                            }
+                            viewModel.onHdrPhotoReleaseFailed(request.requestRevision)
+                        }
+                    } else if (released) {
+                        bindingRestart.value++
+                    }
+                }
+            }
+        }
+    }
+
+    private fun calculateHdrSampleSize(jpegBytes: ByteArray): Int {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size, bounds)
+        val width = bounds.outWidth
+        val height = bounds.outHeight
+        if (width <= 0 || height <= 0) {
+            error("Unable to read HDR frame dimensions")
+        }
+        var sampleSize = 1
+        while ((width / sampleSize).toLong() * (height / sampleSize) >
+            HdrProcessingConfig.MAX_PROCESSING_PIXELS
+        ) {
+            sampleSize *= 2
+        }
+        return sampleSize
+    }
+
+    private fun applyExifOrientation(bitmap: Bitmap, orientation: Int): Bitmap {
+        val degrees = when (orientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+            ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+            ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+            else -> 0f
+        }
+        if (degrees == 0f) {
+            return bitmap
+        }
+        val matrix = Matrix().apply { postRotate(degrees) }
+        val rotated = Bitmap.createBitmap(
+            bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true,
+        )
+        if (rotated !== bitmap) {
+            bitmap.recycle()
+        }
+        return rotated
+    }
+
+    private fun parseExposureTimeNs(value: String?): Long? {
+        if (value.isNullOrBlank()) return null
+        val parts = value.split('/')
+        return if (parts.size == 2) {
+            val numerator = parts[0].toDoubleOrNull() ?: return null
+            val denominator = parts[1].toDoubleOrNull() ?: return null
+            if (denominator == 0.0) return null
+            (numerator / denominator * 1_000_000_000.0).toLong()
+        } else {
+            value.toDoubleOrNull()?.let { (it * 1_000_000_000.0).toLong() }
+        }
+    }
+
+    private suspend fun captureHdrFrame(session: HdrPhotoSession): ByteArray =
+        suspendCancellableCoroutine { continuation ->
+            val stream = ByteArrayOutputStream()
+            val options = ImageCapture.OutputFileOptions.Builder(stream).build()
+            session.takePicture(
+                options,
+                ContextCompat.getMainExecutor(this),
+                object : ImageCapture.OnImageSavedCallback {
+                    override fun onCaptureStarted() {}
+
+                    override fun onImageSaved(output: ImageCapture.OutputFileResults) {
+                        if (continuation.isActive) {
+                            continuation.resume(stream.toByteArray())
+                        }
+                    }
+
+                    override fun onError(exception: ImageCaptureException) {
+                        if (continuation.isActive) {
+                            continuation.resumeWith(Result.failure(exception))
+                        }
+                    }
+                },
+            )
+        }
+
+    private fun finishHdrPhotoRelease(revision: Long) {
+        if (viewModel.hasHdrPhotoOwnership(revision) &&
+            viewModel.completeHdrPhotoCapture(revision) &&
+            viewModel.endHdrPhotoOwnership(revision)
+        ) {
+            hdrPhotoReleasePolicy.clear()
+            bindingRestart.value++
+        }
+    }
+
+    private suspend fun retryHdrPhotoRelease() {
+        val inheritedRevision = hdrPhotoReleasePolicy.consumeInheritedRevision(
+            manualJobActive = hdrPhotoJob?.isActive == true,
+            ownershipRevision = viewModel.hdrPhotoOwnershipRevision(),
+        )
+        val pending = pendingHdrRelease
+        if (pending != null) {
+            if (!hdrPhotoReleasePolicy.canRecover(
+                    viewModel.hdrPhotoOwnershipRevision()
+                )
+            ) {
+                pendingHdrRelease = null
+                return
+            }
+            val released = try {
+                try {
+                    pending.session.clearPreviewSurfaceProvider()
+                } catch (e: Exception) {
+                    Log.w(LOG_TAG, "Unable to clear HDR preview provider on retry", e)
+                }
+                pending.session.unbind(pending.provider)
+            } catch (e: Exception) {
+                Log.w(LOG_TAG, "Unable to retry HDR photo session release", e)
+                false
+            }
+            if (!released) {
+                viewModel.onHdrPhotoReleaseFailed(pending.revision)
+                return
+            }
+            pendingHdrRelease = null
+            hdrPhotoReleasePolicy.completeRecovery(pending.revision)
+            finishHdrPhotoRelease(pending.revision)
+            return
+        }
+
+        if (inheritedRevision != null) {
+            finishHdrPhotoRelease(inheritedRevision)
         }
     }
 
@@ -3309,6 +3842,9 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
 
         if (ModeChrome.PHOTO_ULTRA_HDR_BUTTON !in chrome) {
             photoUltraHdrButton.isVisible = false
+        }
+        if (ModeChrome.PHOTO_HDR_BUTTON !in chrome) {
+            photoHdrButton.isVisible = false
         }
         if (ModeChrome.VIDEO_STABILIZATION_BUTTON !in chrome) {
             videoStabilizationButton.isVisible = false
