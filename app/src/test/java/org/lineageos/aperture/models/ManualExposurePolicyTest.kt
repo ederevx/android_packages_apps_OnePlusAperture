@@ -247,6 +247,99 @@ class ManualExposurePolicyTest {
         assertEquals(selected.focusDistance, session.focusDistance)
     }
 
+    @Test
+    fun isoOnlySelectionIsNotProjected() {
+        val selected = ManualControls(
+            exposure = ManualControls.Exposure(sensitivity = 400),
+            whiteBalance = WhiteBalance.DAYLIGHT,
+            focusDistance = 0f,
+        )
+
+        val plan = ManualExposurePolicy.resolve(selected, PREVIEW_LIMIT_NS)
+
+        assertEquals(selected, plan.repeating)
+        assertNull(plan.stillExposure)
+    }
+
+    @Test
+    fun shortHalfManualExposureRemainsUnchanged() {
+        val selected = ManualControls(
+            exposure = ManualControls.Exposure(exposureTimeNs = 8_000_000L),
+            whiteBalance = WhiteBalance.DAYLIGHT,
+            focusDistance = 0f,
+        )
+
+        val plan = ManualExposurePolicy.resolve(selected, PREVIEW_LIMIT_NS)
+
+        assertEquals(selected, plan.repeating)
+        assertEquals(8_000_000L, plan.repeating?.exposure?.exposureTimeNs)
+        assertNull(plan.stillExposure)
+    }
+
+    @Test
+    fun halfManualExposureAtPreviewLimitRemainsUnchanged() {
+        val selected = ManualControls(
+            exposure = ManualControls.Exposure(exposureTimeNs = PREVIEW_LIMIT_NS),
+            whiteBalance = WhiteBalance.DAYLIGHT,
+            focusDistance = 0f,
+        )
+
+        val plan = ManualExposurePolicy.resolve(selected, PREVIEW_LIMIT_NS)
+
+        assertEquals(selected, plan.repeating)
+        assertNull(plan.stillExposure)
+    }
+
+    @Test
+    fun halfManualLongExposureNeverFeedsTheManualSession() {
+        val selected = ManualControls(
+            exposure = ManualControls.Exposure(exposureTimeNs = 30_000_000_000L),
+            whiteBalance = WhiteBalance.DAYLIGHT,
+            focusDistance = 0f,
+        )
+
+        val plan = ManualExposurePolicy.resolve(selected, PREVIEW_LIMIT_NS)
+
+        assertNull(plan.stillExposure)
+        assertEquals(
+            ManualControls.Exposure(exposureTimeNs = PREVIEW_LIMIT_NS),
+            plan.repeating?.exposure,
+        )
+    }
+
+    @Test
+    fun halfManualLongExposureWithoutBudgetDropsTheExposure() {
+        val selected = ManualControls(
+            exposure = ManualControls.Exposure(exposureTimeNs = 30_000_000_000L),
+            whiteBalance = WhiteBalance.DAYLIGHT,
+            focusDistance = 0f,
+        )
+
+        val plan = ManualExposurePolicy.resolve(selected, null)
+
+        assertNull(plan.stillExposure)
+        assertNull(plan.repeating?.exposure)
+        assertEquals(WhiteBalance.DAYLIGHT, plan.repeating?.whiteBalance)
+        assertEquals(0f, plan.repeating?.focusDistance)
+    }
+
+    @Test
+    fun bothManualLongExposureStillFeedsTheManualSession() {
+        val selected = controls(30_000_000_000L)
+        val plan = ManualExposurePolicy.resolve(selected, PREVIEW_LIMIT_NS)
+        val stillExposure = requireNotNull(plan.stillExposure)
+
+        val repeating = ManualExposurePolicy.repeatingControls(
+            ManualExposurePolicy.manualSessionControls(selected, stillExposure),
+            PREVIEW_LIMIT_NS,
+            ManualExposurePolicy.RepeatingTarget.MANUAL_SESSION,
+        )
+
+        assertEquals(stillExposure, repeating?.exposure)
+        assertEquals(400, repeating?.exposure?.sensitivity)
+        assertEquals(30_000_000_000L, repeating?.exposure?.exposureTimeNs)
+    }
+
     private fun controls(
         exposureTimeNs: Long,
         sensitivity: Int = 400,

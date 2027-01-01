@@ -27,19 +27,69 @@ data class ManualControls(
     }
 
     data class Exposure(
-        val sensitivity: Int,
-        val exposureTimeNs: Long,
-    )
+        /** null = ISO AUTO. */
+        val sensitivity: Int? = null,
+        /** null = SHUTTER AUTO. */
+        val exposureTimeNs: Long? = null,
+    ) {
+        init {
+            require(sensitivity != null || exposureTimeNs != null)
+            require(sensitivity == null || sensitivity > 0)
+            require(exposureTimeNs == null || exposureTimeNs > 0L)
+        }
+    }
 
     data class ExposureLimits(
         val sensitivity: IntRange,
         val exposureTimeNs: LongRange,
         val maxFrameDurationNs: Long,
+        /**
+         * Longest exposure that still fits an ordinary preview frame, or null
+         * when the camera does not advertise a usable frame period.
+         */
+        val previewExposureTimeNs: Long? = null,
+        val vendorIsoExpPriority: VendorIsoExpPriority? = null,
     ) {
-        fun contains(exposure: Exposure): Boolean =
-            exposure.sensitivity in sensitivity &&
-                    exposure.exposureTimeNs in exposureTimeNs &&
-                    exposure.exposureTimeNs <= maxFrameDurationNs
+        /**
+         * ISO range the vendor ISO/exposure priority path advertises. The path
+         * runs AE with one fixed parameter, which is the only way Camera2 can
+         * express a half-manual exposure.
+         */
+        data class VendorIsoExpPriority(
+            val isoRange: IntRange,
+            /**
+             * Longest exposure used on this path. With AE still driving the
+             * sensor, a multi-second exposure priority request freezes the
+             * legacy HAL sensor and the camera never recovers.
+             */
+            val maxExposureTimeNs: Long,
+        )
+
+        /** True when ISO and shutter can be manual independently. */
+        val supportsIndependentExposure: Boolean
+            get() = vendorIsoExpPriority != null
+
+        fun contains(exposure: Exposure): Boolean {
+            val iso = exposure.sensitivity
+            val time = exposure.exposureTimeNs
+
+            if (iso != null && iso !in sensitivity) {
+                return false
+            }
+            if (time != null && (time !in exposureTimeNs || time > maxFrameDurationNs)) {
+                return false
+            }
+            if (iso != null && time != null) {
+                return true
+            }
+
+            val vendor = vendorIsoExpPriority ?: return false
+            return when {
+                iso != null -> iso in vendor.isoRange
+                time != null -> time <= vendor.maxExposureTimeNs
+                else -> false
+            }
+        }
 
         companion object {
             // Pro shutter limits in Camera2 nanoseconds.
@@ -55,6 +105,8 @@ data class ManualControls(
                 sensitivityRange: IntRange?,
                 exposureTimeRange: LongRange?,
                 maxFrameDurationNs: Long?,
+                framePeriodNs: Long?,
+                vendorIsoRange: IntRange? = null,
             ): ExposureLimits? {
                 if (!hasManualSensorCapability ||
                     !supportsAeOff ||
@@ -83,10 +135,29 @@ data class ManualControls(
                     return null
                 }
 
+                val previewBudget = framePeriodNs
+                    ?.let { minOf(it, upperExposure, maxDuration) }
+                    ?.takeIf { it >= lowerExposure }
+
                 return ExposureLimits(
                     sensitivity = sensitivity,
                     exposureTimeNs = lowerExposure..upperExposure,
                     maxFrameDurationNs = maxDuration,
+                    previewExposureTimeNs = previewBudget,
+                    vendorIsoExpPriority = vendorIsoRange
+                        ?.let { range ->
+                            maxOf(range.first, sensitivity.first)..
+                                    minOf(range.last, sensitivity.last)
+                        }
+                        ?.takeIf { it.first <= it.last }
+                        ?.let { isoRange ->
+                            previewBudget?.let {
+                                VendorIsoExpPriority(
+                                    isoRange = isoRange,
+                                    maxExposureTimeNs = it,
+                                )
+                            }
+                        },
                 )
             }
         }

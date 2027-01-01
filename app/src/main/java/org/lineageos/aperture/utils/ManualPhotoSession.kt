@@ -5,8 +5,6 @@
 
 package org.lineageos.aperture.utils
 
-import android.hardware.camera2.CameraMetadata
-import android.hardware.camera2.CaptureRequest
 import android.util.Log
 import androidx.camera.camera2.interop.Camera2CameraControl
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
@@ -23,8 +21,10 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.lifecycle.LifecycleOwner
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
+import org.lineageos.aperture.ext.setManualExposureRequest
 import org.lineageos.aperture.models.CameraConfiguration
 import org.lineageos.aperture.models.ManualControls
+import org.lineageos.aperture.models.ManualExposureRequest
 import org.lineageos.aperture.models.Rotation
 import java.util.concurrent.Executor
 
@@ -137,22 +137,7 @@ internal class ManualPhotoSession private constructor(
                         // Still options are merged over the session options for
                         // the still request. They stay in sync with the session
                         // repeating exposure applied by CameraActivity.
-                        setStillCaptureRequestOption(
-                            CaptureRequest.CONTROL_AE_MODE,
-                            CameraMetadata.CONTROL_AE_MODE_OFF,
-                        )
-                        setStillCaptureRequestOption(
-                            CaptureRequest.SENSOR_SENSITIVITY,
-                            exposure.sensitivity,
-                        )
-                        setStillCaptureRequestOption(
-                            CaptureRequest.SENSOR_EXPOSURE_TIME,
-                            exposure.exposureTimeNs,
-                        )
-                        setStillCaptureRequestOption(
-                            CaptureRequest.SENSOR_FRAME_DURATION,
-                            exposure.exposureTimeNs,
-                        )
+                        setManualExposureRequest(ManualExposureRequest.of(exposure))
                     }
                 }
                 .build()

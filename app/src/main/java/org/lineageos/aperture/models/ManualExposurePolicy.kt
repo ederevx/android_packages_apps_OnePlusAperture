@@ -44,10 +44,38 @@ internal object ManualExposurePolicy {
         val exposure = controls?.exposure
             ?: return Plan(controls, null)
 
+        // Only a manual shutter needs projecting. A manual ISO alone stays on
+        // the repeating request through the vendor ISO priority tag.
+        val exposureTimeNs = exposure.exposureTimeNs
+            ?: return Plan(controls, null)
+
         if (previewExposureLimitNs != null &&
-            exposure.exposureTimeNs <= previewExposureLimitNs
+            exposureTimeNs <= previewExposureLimitNs
         ) {
             return Plan(controls, null)
+        }
+
+        // Over the preview budget a half-manual exposure must never reach the
+        // dedicated long exposure session: its repeating request pins the
+        // exposure time through the vendor exposure priority tags while AE
+        // keeps running, and the legacy HAL freezes the sensor (SOF Freeze)
+        // when such a request has to integrate for seconds, after which the
+        // camera never recovers.
+        //
+        // Unreachable through the UI: half-manual selections are capped to the
+        // preview budget by ExposureLimits.contains. Fail closed here rather
+        // than wedge the camera.
+        if (exposure.sensitivity == null) {
+            return Plan(
+                repeating = ManualControls.create(
+                    exposure = previewExposureLimitNs?.let {
+                        exposure.copy(exposureTimeNs = it)
+                    },
+                    whiteBalance = controls.whiteBalance,
+                    focusDistance = controls.focusDistance,
+                ),
+                stillExposure = null,
+            )
         }
 
         val repeatingExposure = previewExposureLimitNs?.let {

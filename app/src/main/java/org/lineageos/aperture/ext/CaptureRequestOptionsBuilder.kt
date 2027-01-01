@@ -9,6 +9,7 @@ import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureRequest
 import android.os.Build
 import androidx.camera.camera2.interop.CaptureRequestOptions
+import androidx.camera.camera2.interop.StillCaptureInterop
 import androidx.core.util.toRange
 import org.lineageos.aperture.models.ColorCorrectionAberrationMode
 import org.lineageos.aperture.models.DistortionCorrectionMode
@@ -16,7 +17,9 @@ import org.lineageos.aperture.models.EdgeMode
 import org.lineageos.aperture.models.FrameRate
 import org.lineageos.aperture.models.HotPixelMode
 import org.lineageos.aperture.models.ManualControls
+import org.lineageos.aperture.models.ManualExposureRequest
 import org.lineageos.aperture.models.NoiseReductionMode
+import org.lineageos.aperture.models.QcCamera3VendorTags
 import org.lineageos.aperture.models.ShadingMode
 import org.lineageos.aperture.models.VideoStabilizationMode
 
@@ -147,27 +150,138 @@ fun CaptureRequestOptions.Builder.setHotPixelMode(
 @androidx.camera.camera2.interop.ExperimentalCamera2Interop
 fun CaptureRequestOptions.Builder.setManualControls(
     controls: ManualControls?,
-) = setOrClearCaptureRequestOption(
-    CaptureRequest.CONTROL_AE_MODE,
-    controls?.exposure?.let { CameraMetadata.CONTROL_AE_MODE_OFF },
-).setOrClearCaptureRequestOption(
-    CaptureRequest.SENSOR_SENSITIVITY,
-    controls?.exposure?.sensitivity,
-).setOrClearCaptureRequestOption(
-    CaptureRequest.SENSOR_EXPOSURE_TIME,
-    controls?.exposure?.exposureTimeNs,
-).setOrClearCaptureRequestOption(
-    CaptureRequest.SENSOR_FRAME_DURATION,
-    controls?.exposure?.exposureTimeNs,
-).setOrClearCaptureRequestOption(
-    CaptureRequest.CONTROL_AWB_MODE,
-    controls?.whiteBalance?.camera2Mode,
-).setOrClearCaptureRequestOption(
-    CaptureRequest.CONTROL_AF_MODE,
-    controls?.focusDistance?.let {
-        CameraMetadata.CONTROL_AF_MODE_OFF
-    },
-).setOrClearCaptureRequestOption(
-    CaptureRequest.LENS_FOCUS_DISTANCE,
-    controls?.focusDistance,
-)
+) = setManualExposureRequest(ManualExposureRequest.of(controls?.exposure))
+    .setOrClearCaptureRequestOption(
+        CaptureRequest.CONTROL_AWB_MODE,
+        controls?.whiteBalance?.camera2Mode,
+    )
+    .setOrClearCaptureRequestOption(
+        CaptureRequest.CONTROL_AF_MODE,
+        controls?.focusDistance?.let {
+            CameraMetadata.CONTROL_AF_MODE_OFF
+        },
+    )
+    .setOrClearCaptureRequestOption(
+        CaptureRequest.LENS_FOCUS_DISTANCE,
+        controls?.focusDistance,
+    )
+
+@androidx.camera.camera2.interop.ExperimentalCamera2Interop
+internal fun CaptureRequestOptions.Builder.setManualExposureRequest(
+    request: ManualExposureRequest,
+): CaptureRequestOptions.Builder = when (request) {
+    ManualExposureRequest.Auto -> withNoSensorOverrides()
+
+    is ManualExposureRequest.FullManual -> withNoSensorOverrides()
+        .setOrClearCaptureRequestOption(
+            CaptureRequest.CONTROL_AE_MODE,
+            CameraMetadata.CONTROL_AE_MODE_OFF,
+        )
+        .setOrClearCaptureRequestOption(
+            CaptureRequest.SENSOR_SENSITIVITY,
+            request.sensitivity,
+        )
+        .setOrClearCaptureRequestOption(
+            CaptureRequest.SENSOR_EXPOSURE_TIME,
+            request.exposureTimeNs,
+        )
+        .setOrClearCaptureRequestOption(
+            CaptureRequest.SENSOR_FRAME_DURATION,
+            request.exposureTimeNs,
+        )
+
+    is ManualExposureRequest.IsoPriority -> withNoSensorOverrides()
+        .setOrClearCaptureRequestOption(
+            CaptureRequest.CONTROL_AE_MODE,
+            CameraMetadata.CONTROL_AE_MODE_ON,
+        )
+        .setOrClearCaptureRequestOption(
+            QcCamera3VendorTags.USE_ISO_EXP_PRIORITY,
+            request.sensitivity.toLong(),
+        )
+        .setOrClearCaptureRequestOption(
+            QcCamera3VendorTags.SELECT_PRIORITY,
+            QcCamera3VendorTags.ISO_PRIORITY,
+        )
+
+    is ManualExposureRequest.ExposurePriority -> withNoSensorOverrides()
+        .setOrClearCaptureRequestOption(
+            CaptureRequest.CONTROL_AE_MODE,
+            CameraMetadata.CONTROL_AE_MODE_ON,
+        )
+        .setOrClearCaptureRequestOption(
+            QcCamera3VendorTags.USE_ISO_EXP_PRIORITY,
+            request.exposureTimeNs,
+        )
+        .setOrClearCaptureRequestOption(
+            QcCamera3VendorTags.SELECT_PRIORITY,
+            QcCamera3VendorTags.EXPOSURE_PRIORITY,
+        )
+}
+
+@androidx.camera.camera2.interop.ExperimentalCamera2Interop
+private fun CaptureRequestOptions.Builder.withNoSensorOverrides() =
+    setOrClearCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, null)
+        .setOrClearCaptureRequestOption(CaptureRequest.SENSOR_SENSITIVITY, null)
+        .setOrClearCaptureRequestOption(CaptureRequest.SENSOR_EXPOSURE_TIME, null)
+        .setOrClearCaptureRequestOption(CaptureRequest.SENSOR_FRAME_DURATION, null)
+        .setOrClearCaptureRequestOption(QcCamera3VendorTags.USE_ISO_EXP_PRIORITY, null)
+        .setOrClearCaptureRequestOption(QcCamera3VendorTags.SELECT_PRIORITY, null)
+
+@androidx.camera.camera2.interop.ExperimentalCamera2Interop
+internal fun StillCaptureInterop.setManualExposureRequest(
+    request: ManualExposureRequest,
+) {
+    when (request) {
+        ManualExposureRequest.Auto -> Unit
+
+        is ManualExposureRequest.FullManual -> {
+            setStillCaptureRequestOption(
+                CaptureRequest.CONTROL_AE_MODE,
+                CameraMetadata.CONTROL_AE_MODE_OFF,
+            )
+            setStillCaptureRequestOption(
+                CaptureRequest.SENSOR_SENSITIVITY,
+                request.sensitivity,
+            )
+            setStillCaptureRequestOption(
+                CaptureRequest.SENSOR_EXPOSURE_TIME,
+                request.exposureTimeNs,
+            )
+            setStillCaptureRequestOption(
+                CaptureRequest.SENSOR_FRAME_DURATION,
+                request.exposureTimeNs,
+            )
+        }
+
+        is ManualExposureRequest.IsoPriority -> {
+            setStillCaptureRequestOption(
+                CaptureRequest.CONTROL_AE_MODE,
+                CameraMetadata.CONTROL_AE_MODE_ON,
+            )
+            setStillCaptureRequestOption(
+                QcCamera3VendorTags.USE_ISO_EXP_PRIORITY,
+                request.sensitivity.toLong(),
+            )
+            setStillCaptureRequestOption(
+                QcCamera3VendorTags.SELECT_PRIORITY,
+                QcCamera3VendorTags.ISO_PRIORITY,
+            )
+        }
+
+        is ManualExposureRequest.ExposurePriority -> {
+            setStillCaptureRequestOption(
+                CaptureRequest.CONTROL_AE_MODE,
+                CameraMetadata.CONTROL_AE_MODE_ON,
+            )
+            setStillCaptureRequestOption(
+                QcCamera3VendorTags.USE_ISO_EXP_PRIORITY,
+                request.exposureTimeNs,
+            )
+            setStillCaptureRequestOption(
+                QcCamera3VendorTags.SELECT_PRIORITY,
+                QcCamera3VendorTags.EXPOSURE_PRIORITY,
+            )
+        }
+    }
+}

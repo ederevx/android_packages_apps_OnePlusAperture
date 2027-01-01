@@ -24,8 +24,32 @@ internal class ManualControlPresets(
         ).map(Long::toInt)
     }.orEmpty()
 
+    private val vendorIsoRange: IntRange? =
+        limits.exposure?.vendorIsoExpPriority?.isoRange
+
+    private val vendorSensitivities = vendorIsoRange?.let {
+        stops(it.first.toLong()..it.last.toLong(), ISO_STOPS).map(Long::toInt)
+    }.orEmpty()
+
     private val exposureTimes = limits.exposure?.let {
         stops(it.exposureTimeNs, SHUTTER_STOPS)
+    }.orEmpty()
+
+    /**
+     * Shutter stops offered while ISO is automatic. The vendor exposure
+     * priority path keeps AE running; the HAL freezes the sensor when that
+     * request has to integrate for seconds, so the selection stays inside the
+     * preview budget and never reaches the dedicated long exposure session.
+     */
+    private val autoIsoExposureTimes = limits.exposure?.let { exposure ->
+        val budget = exposure.vendorIsoExpPriority?.maxExposureTimeNs
+            ?: return@let emptyList()
+        val upper = minOf(exposure.exposureTimeNs.last, budget)
+        if (upper < exposure.exposureTimeNs.first) {
+            emptyList()
+        } else {
+            stops(exposure.exposureTimeNs.first..upper, SHUTTER_STOPS)
+        }
     }.orEmpty()
 
     private val focusDistances = limits.focus?.let { focus ->
@@ -53,12 +77,30 @@ internal class ManualControlPresets(
         when (parameter) {
             Parameter.ISO -> {
                 val previous = exposure
-                exposure = nextStop(
-                    sensitivities,
-                    previous?.sensitivity,
-                )?.let { iso ->
-                    ManualControls.Exposure(
-                        sensitivity = iso,
+                val independent = vendorIsoRange != null
+                val stopsForIso = when {
+                    independent && previous?.exposureTimeNs == null -> vendorSensitivities
+                    else -> sensitivities
+                }
+                val sensitivity = nextStop(stopsForIso, previous?.sensitivity)
+                exposure = when {
+                    sensitivity == null -> if (independent) {
+                        previous?.exposureTimeNs?.let { time ->
+                            ManualControls.Exposure(
+                                exposureTimeNs = clampToAutoIsoExposureTime(time),
+                            )
+                        }
+                    } else {
+                        null
+                    }
+
+                    independent -> ManualControls.Exposure(
+                        sensitivity = sensitivity,
+                        exposureTimeNs = previous?.exposureTimeNs,
+                    )
+
+                    else -> ManualControls.Exposure(
+                        sensitivity = sensitivity,
                         exposureTimeNs = previous?.exposureTimeNs
                             ?: defaultExposureTime(),
                     )
@@ -67,14 +109,33 @@ internal class ManualControlPresets(
 
             Parameter.SHUTTER -> {
                 val previous = exposure
-                exposure = nextStop(
-                    exposureTimes,
-                    previous?.exposureTimeNs,
-                )?.let { time ->
-                    ManualControls.Exposure(
-                        sensitivity = previous?.sensitivity
-                            ?: defaultSensitivity(),
-                        exposureTimeNs = time,
+                val independent = vendorIsoRange != null
+                val stopsForShutter = when {
+                    // ISO automatic: the shutter runs on the vendor exposure
+                    // priority path, which is capped to the preview budget.
+                    independent && previous?.sensitivity == null -> autoIsoExposureTimes
+                    else -> exposureTimes
+                }
+                val exposureTimeNs = nextStop(stopsForShutter, previous?.exposureTimeNs)
+                exposure = when {
+                    exposureTimeNs == null -> if (independent) {
+                        previous?.sensitivity?.let { sensitivity ->
+                            ManualControls.Exposure(
+                                sensitivity = clampToVendorIso(sensitivity),
+                            )
+                        }
+                    } else {
+                        null
+                    }
+
+                    independent -> ManualControls.Exposure(
+                        sensitivity = previous?.sensitivity,
+                        exposureTimeNs = exposureTimeNs,
+                    )
+
+                    else -> ManualControls.Exposure(
+                        sensitivity = previous?.sensitivity ?: defaultSensitivity(),
+                        exposureTimeNs = exposureTimeNs,
                     )
                 }
             }
@@ -99,6 +160,30 @@ internal class ManualControlPresets(
             whiteBalance,
             focusDistance,
         )
+    }
+
+    private fun clampToVendorIso(sensitivity: Int): Int {
+        val range = requireNotNull(vendorIsoRange)
+        if (sensitivity in range) {
+            return sensitivity
+        }
+        return vendorSensitivities.lastOrNull { it <= sensitivity }
+            ?: vendorSensitivities.first()
+    }
+
+    /**
+     * Turning ISO automatic moves the shutter onto the vendor exposure
+     * priority path, which is capped to the preview budget, so a longer
+     * selection snaps down to the longest stop it can still express.
+     * Returns null when no stop fits, which leaves the shutter automatic too.
+     */
+    private fun clampToAutoIsoExposureTime(exposureTimeNs: Long): Long? {
+        val exposure = requireNotNull(limits.exposure)
+        val budget = requireNotNull(exposure.vendorIsoExpPriority).maxExposureTimeNs
+        if (exposureTimeNs <= budget) {
+            return exposureTimeNs
+        }
+        return autoIsoExposureTimes.lastOrNull { it <= budget }
     }
 
     private fun defaultSensitivity(): Int {

@@ -93,7 +93,7 @@ class Camera private constructor(
      * the camera's highest advertised non-high-speed frame rate.
      */
     val previewExposureLimitNs: Long? =
-        readPreviewExposureLimitNs()
+        manualExposureLimits?.previewExposureTimeNs
 
     val manualFocusLimits: ManualControls.FocusLimits? =
         readManualFocusLimits(availableCaptureRequestKeys)
@@ -453,11 +453,42 @@ class Camera private constructor(
             sensitivityRange = iso.lower..iso.upper,
             exposureTimeRange = exposure.lower..exposure.upper,
             maxFrameDurationNs = maxDuration,
+            framePeriodNs = readPreviewFramePeriodNs(),
+            vendorIsoRange = readVendorIsoRange(iso.lower..iso.upper),
         )
     }
 
-    private fun readPreviewExposureLimitNs(): Long? {
-        val limits = manualExposureLimits ?: return null
+    /**
+     * ISO range the vendor ISO/exposure priority path accepts, or null when the
+     * camera does not advertise that path. Null keeps ISO and shutter coupled.
+     */
+    private fun readVendorIsoRange(
+        sensitivityRange: IntRange,
+    ): IntRange? {
+        val modes = try {
+            camera2CameraInfo.getCameraCharacteristic(
+                QcCamera3VendorTags.ISO_AVAILABLE_MODES
+            )
+        } catch (e: IllegalArgumentException) {
+            Log.w(LOG_TAG, "Vendor ISO modes unavailable for camera $cameraId", e)
+            null
+        } catch (e: IllegalStateException) {
+            Log.w(LOG_TAG, "Vendor ISO modes unavailable for camera $cameraId", e)
+            null
+        } ?: return null
+
+        return if (modes.any { it >= QcCamera3VendorTags.MIN_ISO_MODE }) {
+            sensitivityRange
+        } else {
+            null
+        }
+    }
+
+    /**
+     * Frame period of the camera's highest advertised non-high-speed frame
+     * rate, or null when it cannot be read.
+     */
+    private fun readPreviewFramePeriodNs(): Long? {
         val ranges = camera2CameraInfo.getCameraCharacteristic(
             CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES
         ) ?: return null
@@ -466,13 +497,7 @@ class Camera private constructor(
             .filter { it > 0 }
             .maxOrNull() ?: return null
 
-        val framePeriodNs = 1_000_000_000L / fps
-
-        return minOf(
-            framePeriodNs,
-            limits.exposureTimeNs.last,
-            limits.maxFrameDurationNs,
-        ).takeIf { it >= limits.exposureTimeNs.first }
+        return 1_000_000_000L / fps
     }
 
     private fun readManualFocusLimits(

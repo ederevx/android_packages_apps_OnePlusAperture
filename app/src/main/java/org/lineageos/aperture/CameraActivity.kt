@@ -3676,31 +3676,31 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
 
             when (parameter) {
                 ManualControlPresets.Parameter.ISO -> {
-                    val exposure = controls?.exposure
-                    button.text = if (exposure == null) {
+                    val sensitivity = controls?.exposure?.sensitivity
+                    button.text = if (sensitivity == null) {
                         getString(R.string.manual_iso_auto)
                     } else {
-                        resources.getString(R.string.manual_exposure_iso, exposure.sensitivity)
+                        resources.getString(R.string.manual_exposure_iso, sensitivity)
                     }
                     button.contentDescription = button.text
                 }
 
                 ManualControlPresets.Parameter.SHUTTER -> {
-                    val exposure = controls?.exposure
-                    button.text = if (exposure == null) {
+                    val exposureTimeNs = controls?.exposure?.exposureTimeNs
+                    button.text = if (exposureTimeNs == null) {
                         getString(R.string.manual_shutter_auto)
                     } else {
                         resources.getString(
                             R.string.manual_shutter_value,
-                            formatShutterSpeed(exposure.exposureTimeNs),
+                            formatShutterSpeed(exposureTimeNs),
                         )
                     }
-                    button.contentDescription = if (exposure == null) {
+                    button.contentDescription = if (exposureTimeNs == null) {
                         getString(R.string.manual_shutter_auto)
                     } else {
                         resources.getString(
                             R.string.manual_exposure_shutter,
-                            formatShutterSpeed(exposure.exposureTimeNs),
+                            formatShutterSpeed(exposureTimeNs),
                         )
                     }
                 }
