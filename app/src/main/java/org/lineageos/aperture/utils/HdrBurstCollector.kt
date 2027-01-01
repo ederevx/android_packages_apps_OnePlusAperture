@@ -6,6 +6,10 @@
 package org.lineageos.aperture.utils
 
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.TimeoutException
 
 /**
  * Matches Camera2 capture results and JPEG images by sensor timestamp and
@@ -30,6 +34,9 @@ internal class HdrBurstCollector(
 
     private val lock = Any()
     private val frames = Array(frameCount) { CompletableDeferred<Frame>() }
+    private val acquisitionComplete = CompletableDeferred<Long>()
+    private var matchedCount = 0
+    private var completedAtNs: Long? = null
     private val results = HashMap<Long, Result>()
     private val images = HashMap<Long, ByteArray>()
     private val seenResultTimestamps = HashSet<Long>()
@@ -121,6 +128,29 @@ internal class HdrBurstCollector(
         return frames[index].await()
     }
 
+    suspend fun awaitAcquisitionComplete(): Long = acquisitionComplete.await()
+
+    fun acquisitionCompletedAtNs(): Long? =
+        synchronized(lock) { completedAtNs }
+
+    suspend fun awaitAcquisitionBefore(deadlineNs: Long): Long {
+        val remainingNs = deadlineNs - System.nanoTime()
+        val completed = if (remainingNs > 0L) {
+            val remainingMs = (remainingNs + 999_999L) / 1_000_000L
+            withTimeoutOrNull(remainingMs) {
+                awaitAcquisitionComplete()
+            }
+        } else {
+            null
+        }
+        currentCoroutineContext().ensureActive()
+        val receivedAt = completed ?: acquisitionCompletedAtNs()
+        if (receivedAt == null || receivedAt - deadlineNs > 0L) {
+            throw TimeoutException("HDR Camera2 burst acquisition timed out")
+        }
+        return receivedAt
+    }
+
     fun close() {
         synchronized(lock) {
             if (closed) return
@@ -130,11 +160,11 @@ internal class HdrBurstCollector(
             seenResultTimestamps.clear()
             seenImageTimestamps.clear()
             pendingBytes = 0L
+            val cause = IllegalStateException("HDR burst collector closed")
+            acquisitionComplete.completeExceptionally(cause)
             for (frame in frames) {
                 if (!frame.isCompleted) {
-                    frame.completeExceptionally(
-                        IllegalStateException("HDR burst collector closed")
-                    )
+                    frame.completeExceptionally(cause)
                 }
             }
         }
@@ -148,6 +178,7 @@ internal class HdrBurstCollector(
         seenResultTimestamps.clear()
         seenImageTimestamps.clear()
         pendingBytes = 0L
+        acquisitionComplete.completeExceptionally(cause)
         for (frame in frames) {
             if (!frame.isCompleted) {
                 frame.completeExceptionally(cause)
@@ -167,6 +198,16 @@ internal class HdrBurstCollector(
             failLocked(IllegalStateException("Duplicate HDR burst frame delivery"))
             return
         }
+        matchedCount++
+        val matchedAtNs = if (matchedCount == frameCount) {
+            System.nanoTime()
+        } else {
+            null
+        }
         deferred.complete(Frame(result, jpeg))
+        if (matchedAtNs != null) {
+            completedAtNs = matchedAtNs
+            acquisitionComplete.complete(matchedAtNs)
+        }
     }
 }

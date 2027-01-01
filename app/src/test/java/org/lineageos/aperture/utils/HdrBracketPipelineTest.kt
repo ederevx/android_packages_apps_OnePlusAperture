@@ -9,8 +9,11 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -21,6 +24,8 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
+import java.util.Collections
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicInteger
 
 class HdrBracketPipelineTest {
@@ -351,24 +356,37 @@ class HdrBracketPipelineTest {
         assertEquals(3, releasesAfter.get())
     }
 
+    private fun collectorResult(index: Int, timestamp: Long = 100L + index) =
+        HdrBurstCollector.Result(
+            index = index,
+            timestampNs = timestamp,
+            exposureTimeNs = 10_000_000L,
+            sensitivity = 100,
+        )
+
+    private fun burstFrame(index: Int) =
+        HdrBurstCollector.Frame(
+            collectorResult(index),
+            byteArrayOf(index.toByte()),
+        )
+
+    private fun deliverFrame(collector: HdrBurstCollector, index: Int) {
+        val timestamp = 100L + index
+        collector.onResult(collectorResult(index, timestamp))
+        collector.onImage(timestamp, byteArrayOf(index.toByte()))
+    }
+
     @Test
     fun collectBurstDeliversOrderedFramesAndReleasesBeforeFinalDecode() = runBlocking {
-        val order = mutableListOf<String>()
+        val order = Collections.synchronizedList(mutableListOf<String>())
         val releases = AtomicInteger()
         val frames = HdrBracketPipeline.collectBurst<Int>(
             count = 3,
             awaitFrame = { index ->
                 order.add("acquire$index")
-                HdrBurstCollector.Frame(
-                    HdrBurstCollector.Result(
-                        index = index,
-                        timestampNs = 100L + index,
-                        exposureTimeNs = 10_000_000L,
-                        sensitivity = 100,
-                    ),
-                    byteArrayOf(index.toByte()),
-                )
+                burstFrame(index)
             },
+            awaitAcquisition = { order.add("acquire2") },
             decode = { index, _, _ ->
                 order.add("decode$index")
                 index
@@ -377,6 +395,7 @@ class HdrBracketPipelineTest {
                 order.add("release")
                 releases.incrementAndGet()
             },
+            onAcquisitionAborted = {},
         )
         assertEquals(listOf(0, 1, 2), frames)
         assertEquals(1, releases.get())
@@ -390,17 +409,8 @@ class HdrBracketPipelineTest {
         val maximum = AtomicInteger()
         val frames = HdrBracketPipeline.collectBurst<Int>(
             count = 3,
-            awaitFrame = { index ->
-                HdrBurstCollector.Frame(
-                    HdrBurstCollector.Result(
-                        index = index,
-                        timestampNs = 100L + index,
-                        exposureTimeNs = 10_000_000L,
-                        sensitivity = 100,
-                    ),
-                    byteArrayOf(index.toByte()),
-                )
-            },
+            awaitFrame = { index -> burstFrame(index) },
+            awaitAcquisition = {},
             decode = { index, _, _ ->
                 val current = active.incrementAndGet()
                 maximum.accumulateAndGet(current) { previous, candidate ->
@@ -410,6 +420,7 @@ class HdrBracketPipelineTest {
                 index
             },
             onAcquisitionComplete = {},
+            onAcquisitionAborted = {},
             dispatcher = Dispatchers.Default,
         )
         assertEquals(listOf(0, 1, 2), frames)
@@ -422,11 +433,295 @@ class HdrBracketPipelineTest {
             HdrBracketPipeline.collectBurst<Int>(
                 count = 1,
                 awaitFrame = { error("unused") },
+                awaitAcquisition = {},
                 decode = { _, _, _ -> 0 },
                 onAcquisitionComplete = {},
+                onAcquisitionAborted = {},
             )
             fail("Expected unsupported frame count")
         } catch (_: IllegalArgumentException) {
+        }
+    }
+
+    @Test
+    fun timelyBurstReleasesWhileFirstDecodeIsBlocked() = runBlocking {
+        withTimeout(TEST_TIMEOUT_MS) {
+            val collector = HdrBurstCollector(3, 1024L)
+            val decodeStarted = CompletableDeferred<Unit>()
+            val releaseDecode = CompletableDeferred<Unit>()
+            val released = CompletableDeferred<Unit>()
+            val deadlineArmed = CompletableDeferred<Unit>()
+            val aborted = AtomicInteger()
+            val job = async {
+                HdrBracketPipeline.collectBurst<Int>(
+                    count = 3,
+                    awaitFrame = collector::awaitFrame,
+                    awaitAcquisition = {
+                        decodeStarted.await()
+                        val deadlineNs = System.nanoTime() + 500_000_000L
+                        deadlineArmed.complete(Unit)
+                        collector.awaitAcquisitionBefore(deadlineNs)
+                    },
+                    decode = { index, _, _ ->
+                        if (index == 0) {
+                            decodeStarted.complete(Unit)
+                            releaseDecode.await()
+                        }
+                        index
+                    },
+                    onAcquisitionComplete = { released.complete(Unit) },
+                    onAcquisitionAborted = { aborted.incrementAndGet() },
+                    dispatcher = Dispatchers.Default,
+                )
+            }
+            deliverFrame(collector, 0)
+            decodeStarted.await()
+            deadlineArmed.await()
+            deliverFrame(collector, 1)
+            deliverFrame(collector, 2)
+            released.await()
+            delay(600L)
+            assertEquals(0, aborted.get())
+            assertFalse(job.isCompleted)
+            releaseDecode.complete(Unit)
+            assertEquals(listOf(0, 1, 2), job.await())
+            collector.close()
+        }
+    }
+
+    @Test
+    fun missingThirdFrameTimesOutDuringBlockedDecode() = runBlocking {
+        withTimeout(TEST_TIMEOUT_MS) {
+            val collector = HdrBurstCollector(3, 1024L)
+            val decodeStarted = CompletableDeferred<Unit>()
+            val releaseDecode = CompletableDeferred<Unit>()
+            val decoderExited = CompletableDeferred<Unit>()
+            val deadlineArmed = CompletableDeferred<Unit>()
+            val aborted = CompletableDeferred<Unit>()
+            val completions = AtomicInteger()
+            val failure = CompletableDeferred<Throwable>()
+            val job = launch {
+                try {
+                    HdrBracketPipeline.collectBurst<Int>(
+                        count = 3,
+                        awaitFrame = collector::awaitFrame,
+                        awaitAcquisition = {
+                            decodeStarted.await()
+                            val deadlineNs = System.nanoTime() + 500_000_000L
+                            deadlineArmed.complete(Unit)
+                            collector.awaitAcquisitionBefore(deadlineNs)
+                        },
+                        decode = { index, _, _ ->
+                            if (index == 0) {
+                                decodeStarted.complete(Unit)
+                                try {
+                                    withContext(NonCancellable) {
+                                        releaseDecode.await()
+                                    }
+                                } finally {
+                                    decoderExited.complete(Unit)
+                                }
+                            }
+                            index
+                        },
+                        onAcquisitionComplete = { completions.incrementAndGet() },
+                        onAcquisitionAborted = { aborted.complete(Unit) },
+                        dispatcher = Dispatchers.Default,
+                    )
+                    failure.complete(AssertionError("Expected timeout"))
+                } catch (e: Throwable) {
+                    failure.complete(e)
+                }
+            }
+            try {
+                deliverFrame(collector, 0)
+                decodeStarted.await()
+                deadlineArmed.await()
+                deliverFrame(collector, 1)
+                aborted.await()
+                assertFalse(decoderExited.isCompleted)
+                assertEquals(0, completions.get())
+            } finally {
+                releaseDecode.complete(Unit)
+            }
+            val error = failure.await()
+            job.join()
+            assertTrue(error is TimeoutException)
+            collector.close()
+        }
+    }
+
+    @Test
+    fun cancellationDuringAcquisitionReleasesSession() = runBlocking {
+        withTimeout(TEST_TIMEOUT_MS) {
+            val collector = HdrBurstCollector(3, 1024L)
+            val acquisitionStarted = CompletableDeferred<Unit>()
+            val aborted = AtomicInteger()
+            val completed = AtomicInteger()
+            val job = launch {
+                HdrBracketPipeline.collectBurst<Int>(
+                    count = 3,
+                    awaitFrame = collector::awaitFrame,
+                    awaitAcquisition = {
+                        acquisitionStarted.complete(Unit)
+                        awaitCancellation()
+                    },
+                    decode = { index, _, _ -> index },
+                    onAcquisitionComplete = { completed.incrementAndGet() },
+                    onAcquisitionAborted = {
+                        aborted.incrementAndGet()
+                        collector.close()
+                    },
+                    dispatcher = Dispatchers.Default,
+                )
+            }
+            acquisitionStarted.await()
+            job.cancelAndJoin()
+            assertEquals(1, aborted.get())
+            assertEquals(0, completed.get())
+            try {
+                collector.awaitAcquisitionComplete()
+                fail("Expected closed collector failure")
+            } catch (_: IllegalStateException) {
+            }
+        }
+    }
+
+    @Test
+    fun cancellationDuringDeferredDecodingPreservesRelease() = runBlocking {
+        withTimeout(TEST_TIMEOUT_MS) {
+            val collector = HdrBurstCollector(3, 1024L)
+            val releaseDone = CompletableDeferred<Unit>()
+            val decodeStarted = CompletableDeferred<Unit>()
+            val aborted = AtomicInteger()
+            val completed = AtomicInteger()
+            val job = launch {
+                HdrBracketPipeline.collectBurst<Int>(
+                    count = 3,
+                    awaitFrame = collector::awaitFrame,
+                    awaitAcquisition = {
+                        collector.awaitAcquisitionBefore(
+                            System.nanoTime() + 1_000_000_000L
+                        )
+                    },
+                    decode = { index, _, _ ->
+                        if (index == 0) {
+                            decodeStarted.complete(Unit)
+                            awaitCancellation()
+                        }
+                        index
+                    },
+                    onAcquisitionComplete = {
+                        completed.incrementAndGet()
+                        releaseDone.complete(Unit)
+                    },
+                    onAcquisitionAborted = { aborted.incrementAndGet() },
+                    dispatcher = Dispatchers.Default,
+                )
+            }
+            deliverFrame(collector, 0)
+            decodeStarted.await()
+            deliverFrame(collector, 1)
+            deliverFrame(collector, 2)
+            releaseDone.await()
+            assertEquals(1, completed.get())
+            job.cancelAndJoin()
+            assertEquals(0, aborted.get())
+            assertEquals(1, completed.get())
+            collector.close()
+        }
+    }
+
+    @Test
+    fun decoderFailureAbortsOutstandingAcquisition() = runBlocking {
+        withTimeout(TEST_TIMEOUT_MS) {
+            val aborted = AtomicInteger()
+            val failure = CompletableDeferred<Throwable>()
+            val job = launch {
+                try {
+                    HdrBracketPipeline.collectBurst<Int>(
+                        count = 2,
+                        awaitFrame = { index -> burstFrame(index) },
+                        awaitAcquisition = { awaitCancellation() },
+                        decode = { _, _, _ -> error("decode failed") },
+                        onAcquisitionComplete = {},
+                        onAcquisitionAborted = { aborted.incrementAndGet() },
+                        dispatcher = Dispatchers.Default,
+                    )
+                    failure.complete(AssertionError("Expected decode failure"))
+                } catch (e: Throwable) {
+                    failure.complete(e)
+                }
+            }
+            val error = failure.await()
+            job.join()
+            assertTrue(error is IllegalStateException)
+            assertEquals("decode failed", error.message)
+            assertEquals(1, aborted.get())
+        }
+    }
+
+    @Test
+    fun releaseFailurePreventsFinalBurstDecode() = runBlocking {
+        val finalDecodes = AtomicInteger()
+        val aborted = AtomicInteger()
+        try {
+            HdrBracketPipeline.collectBurst<Int>(
+                count = 2,
+                awaitFrame = { index -> burstFrame(index) },
+                awaitAcquisition = {},
+                decode = { index, _, _ ->
+                    if (index == 1) finalDecodes.incrementAndGet()
+                    index
+                },
+                onAcquisitionComplete = { error("release failed") },
+                onAcquisitionAborted = { aborted.incrementAndGet() },
+                dispatcher = Dispatchers.Default,
+            )
+            fail("Expected release failure")
+        } catch (e: IllegalStateException) {
+            assertEquals("release failed", e.message)
+        }
+        assertEquals(0, finalDecodes.get())
+        assertEquals(1, aborted.get())
+    }
+
+    @Test
+    fun twoFrameBurstReleasesIndependentlyOfDecode() = runBlocking {
+        withTimeout(TEST_TIMEOUT_MS) {
+            val collector = HdrBurstCollector(2, 1024L)
+            val releaseDone = CompletableDeferred<Unit>()
+            val decodeStarted = CompletableDeferred<Unit>()
+            val releaseDecode = CompletableDeferred<Unit>()
+            val job = async {
+                HdrBracketPipeline.collectBurst<Int>(
+                    count = 2,
+                    awaitFrame = collector::awaitFrame,
+                    awaitAcquisition = {
+                        collector.awaitAcquisitionBefore(
+                            System.nanoTime() + 500_000_000L
+                        )
+                    },
+                    decode = { index, _, _ ->
+                        if (index == 0) {
+                            decodeStarted.complete(Unit)
+                            releaseDecode.await()
+                        }
+                        index
+                    },
+                    onAcquisitionComplete = { releaseDone.complete(Unit) },
+                    onAcquisitionAborted = {},
+                    dispatcher = Dispatchers.Default,
+                )
+            }
+            deliverFrame(collector, 0)
+            decodeStarted.await()
+            deliverFrame(collector, 1)
+            releaseDone.await()
+            assertFalse(job.isCompleted)
+            releaseDecode.complete(Unit)
+            assertEquals(listOf(0, 1), job.await())
+            collector.close()
         }
     }
 }

@@ -222,7 +222,6 @@ import java.io.FileNotFoundException
 import java.io.InputStream
 import java.io.OutputStream
 import java.util.Locale
-import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.roundToLong
@@ -2788,6 +2787,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         var camera2Session: HdrCamera2Session? = null
         var burstCollector: HdrBurstCollector? = null
         val hdrStartMs = SystemClock.elapsedRealtime()
+        val hdrStartNs = System.nanoTime()
         val hdrTimings = LinkedHashMap<String, Any>()
         fun recordTiming(name: String) {
             hdrTimings[name] = SystemClock.elapsedRealtime() - hdrStartMs
@@ -3025,25 +3025,38 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                         burstCollector = collector
                         usedBurstBackend = true
                         acquisition = HdrAcquisition(metering.orientation, bracket)
+                        var releaseAttempted = false
+                        suspend fun releaseBurst(): Boolean {
+                            if (camera2Session !== burst) {
+                                return true
+                            }
+                            if (releaseAttempted) {
+                                return false
+                            }
+                            releaseAttempted = true
+                            val released = try {
+                                burst.closeAndAwait()
+                            } finally {
+                                collector.close()
+                                burstCollector = null
+                            }
+                            recordTiming("session_closed")
+                            if (released) {
+                                camera2Session = null
+                            }
+                            return released
+                        }
                         val burstDeadlineNs = System.nanoTime() +
                             actualSelection.acquisitionTimeoutMs * 1_000_000L
                         val decodedBurst =
                             HdrBracketPipeline.collectBurst<DecodedHdrFrame>(
                                 count = bracket.exposures.size,
-                                awaitFrame = { index ->
-                                    val remainingNs = burstDeadlineNs - System.nanoTime()
-                                    if (remainingNs <= 0L) {
-                                        throw TimeoutException(
-                                            "HDR Camera2 burst acquisition timed out"
-                                        )
-                                    }
-                                    val remainingMs =
-                                        (remainingNs + 999_999L) / 1_000_000L
-                                    withTimeoutOrNull(remainingMs) {
-                                        collector.awaitFrame(index)
-                                    } ?: throw TimeoutException(
-                                        "HDR Camera2 burst acquisition timed out"
-                                    )
+                                awaitFrame = collector::awaitFrame,
+                                awaitAcquisition = {
+                                    val receivedAt =
+                                        collector.awaitAcquisitionBefore(burstDeadlineNs)
+                                    hdrTimings["last_jpeg_received"] =
+                                        (receivedAt - hdrStartNs) / 1_000_000L
                                 },
                                 decode = { index, frame, first ->
                                     decodeHdrFrame(
@@ -3057,16 +3070,30 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                                     )
                                 },
                                 onAcquisitionComplete = {
-                                    recordTiming("last_jpeg_received")
                                     ensureHdrOwned()
-                                    val released = burst.closeAndAwait()
-                                    collector.close()
-                                    burstCollector = null
-                                    recordTiming("session_closed")
-                                    check(released) {
+                                    check(releaseBurst()) {
                                         "Unable to release HDR acquisition session"
                                     }
-                                    camera2Session = null
+                                },
+                                onAcquisitionAborted = {
+                                    if (camera2Session === burst &&
+                                        !releaseAttempted
+                                    ) {
+                                        try {
+                                            if (!releaseBurst()) {
+                                                Log.w(
+                                                    LOG_TAG,
+                                                    "HDR Camera2 release remains pending",
+                                                )
+                                            }
+                                        } catch (e: Exception) {
+                                            Log.w(
+                                                LOG_TAG,
+                                                "Unable to release aborted HDR burst",
+                                                e,
+                                            )
+                                        }
+                                    }
                                 },
                             )
                         decodedFrames = decodedBurst
