@@ -28,9 +28,9 @@ import org.lineageos.aperture.models.Rotation
 import java.util.concurrent.Executor
 
 /**
- * A dedicated still-capture session that keeps the selected long exposure on
- * the still request while the repeating preview request receives a short
- * projected exposure.
+ * A dedicated still-capture session that carries the selected long exposure on
+ * its repeating request, so the sensor actually integrates it, while the
+ * ordinary preview binding keeps a short projected exposure.
  */
 @androidx.annotation.OptIn(ExperimentalCamera2Interop::class)
 internal class ManualPhotoSession private constructor(
@@ -114,6 +114,9 @@ internal class ManualPhotoSession private constructor(
                 .setFlashMode(ImageCapture.FLASH_MODE_OFF)
                 .apply {
                     camera2Interop {
+                        // Still options are merged over the session options for
+                        // the still request. They stay in sync with the session
+                        // repeating exposure applied by CameraActivity.
                         setStillCaptureRequestOption(
                             CaptureRequest.CONTROL_AE_MODE,
                             CameraMetadata.CONTROL_AE_MODE_OFF,

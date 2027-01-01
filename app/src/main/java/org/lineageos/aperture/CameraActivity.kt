@@ -1225,12 +1225,14 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                             val repeatingControls = repeatingManualControls(
                                 configuration,
                                 currentState.manualControls,
+                                ManualExposurePolicy.RepeatingTarget.ORDINARY_PREVIEW,
                             )
                             val requestKey = configuration to repeatingControls
                             if (requestCache.beginApply(requestKey)) {
                                 val options = buildCaptureRequestOptions(
                                     configuration,
                                     currentState.manualControls,
+                                    ManualExposurePolicy.RepeatingTarget.ORDINARY_PREVIEW,
                                 )
                                 control.setCaptureRequestOptions(options).await()
                                 if (!viewModel.isCurrentCaptureRequestState(
@@ -2597,9 +2599,18 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
             }
 
             val control = Camera2CameraControl.from(camera.cameraControl)
+            // The ordinary preview is detached for the whole session, so this
+            // binding may carry the authoritative exposure. The sensor latches
+            // exposure and frame length at SOF; a projected short exposure on
+            // this repeating request would preempt the long still integration
+            // (HAL applies the repeating request 30 ms after the still request).
             val options = buildCaptureRequestOptions(
                 request.configuration,
-                request.controls,
+                ManualExposurePolicy.manualSessionControls(
+                    request.controls,
+                    request.exposure,
+                ),
+                ManualExposurePolicy.RepeatingTarget.MANUAL_SESSION,
             )
             control.setCaptureRequestOptions(options).await()
             if (!viewModel.hasManualPhotoOwnership(request.requestRevision)) {
@@ -2984,6 +2995,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
     private fun buildCaptureRequestOptions(
         configuration: CameraConfiguration,
         manualControls: ManualControls?,
+        repeatingTarget: ManualExposurePolicy.RepeatingTarget,
     ): CaptureRequestOptions {
         check(
             manualControls == null ||
@@ -2994,7 +3006,11 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
 
         val options = configuration.camera2Options
         val video = configuration as? CameraConfiguration.Video
-        val repeatingControls = repeatingManualControls(configuration, manualControls)
+        val repeatingControls = repeatingManualControls(
+            configuration,
+            manualControls,
+            repeatingTarget,
+        )
 
         return CaptureRequestOptions.Builder()
             .setFrameRate(video?.videoFrameRate)
@@ -3020,14 +3036,16 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
     private fun repeatingManualControls(
         configuration: CameraConfiguration,
         manualControls: ManualControls?,
+        repeatingTarget: ManualExposurePolicy.RepeatingTarget,
     ): ManualControls? = if (
         configuration is CameraConfiguration.Photo &&
         configuration.cameraMode == CameraMode.PRO
     ) {
-        ManualExposurePolicy.resolve(
+        ManualExposurePolicy.repeatingControls(
             manualControls,
             configuration.camera.previewExposureLimitNs,
-        ).repeating
+            repeatingTarget,
+        )
     } else {
         manualControls
     }
