@@ -105,6 +105,18 @@ class Camera private constructor(
         hasRequestKey = CaptureRequest.CONTROL_AWB_MODE in availableCaptureRequestKeys,
     )
 
+    val supportsHdrPhotoAutoFocus: Boolean by lazy {
+        camera2CameraInfo.getCameraCharacteristic(
+            CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES
+        )?.contains(CameraMetadata.CONTROL_AF_MODE_AUTO) == true
+    }
+
+    val supportsHdrPhotoAwbLock: Boolean by lazy {
+        camera2CameraInfo.getCameraCharacteristic(
+            CameraCharacteristics.CONTROL_AWB_LOCK_AVAILABLE
+        ) == true
+    }
+
     val intrinsicZoomRatio = cameraInfo.intrinsicZoomRatio
 
     private val imageCaptureCapabilities = ImageCapture.getImageCaptureCapabilities(cameraInfo)
@@ -117,6 +129,15 @@ class Camera private constructor(
             ImageCapture.OUTPUT_FORMAT_RAW_JPEG -> PhotoOutputFormat.RAW_JPEG
             else -> error("Unknown CameraX output format $it")
         }
+    }
+
+    val supportsHdrFusionPhoto: Boolean by lazy {
+        cameraFacing == CameraFacing.BACK &&
+            manualExposureLimits != null &&
+            supportsHdrPhotoAutoFocus &&
+            supportsHdrPhotoAwbLock &&
+            supportedWhiteBalances.isNotEmpty() &&
+            PhotoOutputFormat.JPEG in supportedPhotoOutputFormats
     }
 
     private val supportedVideoFrameRates = cameraInfo.supportedFrameRateRanges.mapNotNull {

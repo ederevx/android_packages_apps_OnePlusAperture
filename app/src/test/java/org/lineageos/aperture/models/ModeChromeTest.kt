@@ -21,6 +21,7 @@ class ModeChromeTest {
                 ModeChrome.ASPECT_RATIO_BUTTON,
                 ModeChrome.EFFECT_BUTTON,
                 ModeChrome.PHOTO_ULTRA_HDR_BUTTON,
+                ModeChrome.PHOTO_HDR_BUTTON,
                 ModeChrome.TIMER_BUTTON,
                 ModeChrome.GRID_BUTTON,
                 ModeChrome.SETTINGS_BUTTON,
