@@ -78,8 +78,7 @@ class Camera private constructor(
         cameraInfo.exposureState.exposureCompensationRange.toClosedRange<Int>()
 
     private val hasManualSensorCapability =
-        (cameraFacing == CameraFacing.BACK ||
-                cameraFacing == CameraFacing.FRONT) &&
+        ManualExposurePolicy.isEligibleFacing(cameraFacing) &&
                 camera2CameraInfo.getCameraCharacteristic(
                     CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES
                 )?.contains(
@@ -88,6 +87,13 @@ class Camera private constructor(
 
     val manualExposureLimits: ManualControls.ExposureLimits? =
         readManualExposureLimits(availableCaptureRequestKeys)
+
+    /**
+     * Maximum exposure duration that still fits an ordinary preview frame at
+     * the camera's highest advertised non-high-speed frame rate.
+     */
+    val previewExposureLimitNs: Long? =
+        readPreviewExposureLimitNs()
 
     val manualFocusLimits: ManualControls.FocusLimits? =
         readManualFocusLimits(availableCaptureRequestKeys)
@@ -413,9 +419,7 @@ class Camera private constructor(
     private fun readManualExposureLimits(
         requestKeys: Set<CaptureRequest.Key<*>>,
     ): ManualControls.ExposureLimits? {
-        if (cameraFacing != CameraFacing.BACK &&
-            cameraFacing != CameraFacing.FRONT
-        ) {
+        if (!ManualExposurePolicy.isEligibleFacing(cameraFacing)) {
             return null
         }
 
@@ -450,6 +454,25 @@ class Camera private constructor(
             exposureTimeRange = exposure.lower..exposure.upper,
             maxFrameDurationNs = maxDuration,
         )
+    }
+
+    private fun readPreviewExposureLimitNs(): Long? {
+        val limits = manualExposureLimits ?: return null
+        val ranges = camera2CameraInfo.getCameraCharacteristic(
+            CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES
+        ) ?: return null
+
+        val fps = ranges.map { it.upper }
+            .filter { it > 0 }
+            .maxOrNull() ?: return null
+
+        val framePeriodNs = 1_000_000_000L / fps
+
+        return minOf(
+            framePeriodNs,
+            limits.exposureTimeNs.last,
+            limits.maxFrameDurationNs,
+        ).takeIf { it >= limits.exposureTimeNs.first }
     }
 
     private fun readManualFocusLimits(
