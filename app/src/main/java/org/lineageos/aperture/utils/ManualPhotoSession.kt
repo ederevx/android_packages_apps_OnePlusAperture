@@ -8,6 +8,7 @@ package org.lineageos.aperture.utils
 import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureRequest
 import android.util.Log
+import androidx.camera.camera2.interop.Camera2CameraControl
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.camera2.interop.camera2Interop
 import androidx.camera.core.Camera
@@ -30,7 +31,9 @@ import java.util.concurrent.Executor
 /**
  * A dedicated still-capture session that carries the selected long exposure on
  * its repeating request, so the sensor actually integrates it, while the
- * ordinary preview binding keeps a short projected exposure.
+ * ordinary preview binding keeps a short projected exposure. Unbinding also
+ * clears the session's capture request options, which CameraX shares with the
+ * ordinary binding for the same camera.
  */
 @androidx.annotation.OptIn(ExperimentalCamera2Interop::class)
 internal class ManualPhotoSession private constructor(
@@ -65,6 +68,23 @@ internal class ManualPhotoSession private constructor(
 
     suspend fun unbind(provider: ProcessCameraProvider): Boolean =
         withContext(NonCancellable) {
+            // The session applied the authoritative exposure to the shared
+            // Camera2CameraControl capture request options bundle. CameraX
+            // keeps that bundle per camera, across use case graphs, so it
+            // would leak into the ordinary rebind and freeze the viewfinder
+            // for one full exposure. Drop it before unbinding.
+            //
+            // Fire and forget: the call is posted to the camera's sequential
+            // executor ahead of provider.unbind(), and awaiting it would wait
+            // for a frame acknowledgement that is a whole exposure away.
+            boundCamera?.let { camera ->
+                try {
+                    Camera2CameraControl.from(camera.cameraControl)
+                        .clearCaptureRequestOptions()
+                } catch (e: Exception) {
+                    Log.w(LOG_TAG, "Unable to clear manual capture request options", e)
+                }
+            }
             boundCamera = null
             try {
                 provider.unbind(preview, imageCapture)
