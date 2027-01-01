@@ -35,7 +35,7 @@ class HdrBracketPipelineTest {
         val active = AtomicInteger()
         val maximum = AtomicInteger()
         val captures = AtomicInteger()
-        val frames = HdrBracketPipeline.collect(
+        val frames = HdrBracketPipeline.collect<Int, Pair<Int, Int>>(
             exposures = listOf(0, 1, 2),
             capture = { index ->
                 captures.incrementAndGet()
@@ -59,7 +59,7 @@ class HdrBracketPipelineTest {
         withTimeout(TEST_TIMEOUT_MS) {
             val secondCaptureStarted = CompletableDeferred<Unit>()
             val firstDecodeStarted = CompletableDeferred<Unit>()
-            val frames = HdrBracketPipeline.collect(
+            val frames = HdrBracketPipeline.collect<Int, Pair<Int, Int>>(
                 exposures = listOf(0, 1),
                 capture = { index ->
                     if (index == 1) {
@@ -85,7 +85,7 @@ class HdrBracketPipelineTest {
     @Test
     fun acquisitionCompletionRunsExactlyOnce() = runBlocking {
         val completions = AtomicInteger()
-        HdrBracketPipeline.collect(
+        HdrBracketPipeline.collect<Int, Int>(
             exposures = listOf(0, 1, 2),
             capture = { byteArrayOf(it.toByte()) },
             decode = { index, _, _ -> index },
@@ -103,7 +103,7 @@ class HdrBracketPipelineTest {
             val releaseFinalDecode = CompletableDeferred<Unit>()
             val acquisitionDone = CompletableDeferred<Unit>()
             val job = launch {
-                HdrBracketPipeline.collect(
+                HdrBracketPipeline.collect<Int, Int>(
                     exposures = listOf(0, 1),
                     capture = { byteArrayOf(it.toByte()) },
                     decode = { index, _, _ ->
@@ -130,7 +130,7 @@ class HdrBracketPipelineTest {
     fun captureFailureDoesNotSignalAcquisitionCompletion() = runBlocking {
         val completions = AtomicInteger()
         try {
-            HdrBracketPipeline.collect(
+            HdrBracketPipeline.collect<Int, Int>(
                 exposures = listOf(0, 1),
                 capture = { index ->
                     if (index == 1) error("capture failed")
@@ -151,7 +151,7 @@ class HdrBracketPipelineTest {
     fun cancellationDoesNotBeginAnotherCapture() = runBlocking {
         val captures = AtomicInteger()
         try {
-            HdrBracketPipeline.collect(
+            HdrBracketPipeline.collect<Int, Int>(
                 exposures = listOf(0, 1),
                 capture = {
                     captures.incrementAndGet()
@@ -171,7 +171,7 @@ class HdrBracketPipelineTest {
     fun releaseFailurePreventsFinalDecode() = runBlocking {
         val finalDecodes = AtomicInteger()
         try {
-            HdrBracketPipeline.collect(
+            HdrBracketPipeline.collect<Int, Int>(
                 exposures = listOf(0, 1),
                 capture = { byteArrayOf(it.toByte()) },
                 decode = { index, _, _ ->
@@ -195,7 +195,7 @@ class HdrBracketPipelineTest {
             val completions = AtomicInteger()
             var failure: IllegalStateException? = null
             try {
-                HdrBracketPipeline.collect(
+                HdrBracketPipeline.collect<Int, Nothing>(
                     exposures = listOf(0, 1),
                     capture = { index ->
                         if (index == 1) {
@@ -235,7 +235,7 @@ class HdrBracketPipelineTest {
             val releaseCleanup = CompletableDeferred<Unit>()
             val cleanupFinished = CompletableDeferred<Unit>()
             val job = launch {
-                HdrBracketPipeline.collect(
+                HdrBracketPipeline.collect<Int, Int>(
                     exposures = listOf(0, 1),
                     capture = { index ->
                         if (index == 0) {
@@ -278,7 +278,7 @@ class HdrBracketPipelineTest {
     fun maximumSimultaneousDecodersIsOne() = runBlocking {
         val active = AtomicInteger()
         val maximum = AtomicInteger()
-        HdrBracketPipeline.collect(
+        HdrBracketPipeline.collect<Int, Int>(
             exposures = listOf(0, 1, 2),
             capture = { index ->
                 byteArrayOf(index.toByte())
@@ -299,7 +299,7 @@ class HdrBracketPipelineTest {
     @Test
     fun firstFrameMetadataIsReused() = runBlocking {
         val seen = mutableListOf<Int?>()
-        HdrBracketPipeline.collect(
+        HdrBracketPipeline.collect<Int, FrameMetadata>(
             exposures = listOf(0, 1, 2),
             capture = { index -> byteArrayOf(index.toByte()) },
             decode = { index, _, first ->
@@ -317,7 +317,7 @@ class HdrBracketPipelineTest {
     fun twoFrameFallbackReleasesAfterSecondCapture() = runBlocking {
         val completions = AtomicInteger()
         val order = mutableListOf<String>()
-        HdrBracketPipeline.collect(
+        HdrBracketPipeline.collect<Int, Int>(
             exposures = listOf(0, 1),
             capture = { index ->
                 order.add("capture$index")
@@ -337,7 +337,7 @@ class HdrBracketPipelineTest {
     fun threeFrameBracketReleasesAfterThirdCapture() = runBlocking {
         val releasesAfter = AtomicInteger()
         val captures = AtomicInteger()
-        HdrBracketPipeline.collect(
+        HdrBracketPipeline.collect<Int, Int>(
             exposures = listOf(0, 1, 2),
             capture = { index ->
                 captures.incrementAndGet()

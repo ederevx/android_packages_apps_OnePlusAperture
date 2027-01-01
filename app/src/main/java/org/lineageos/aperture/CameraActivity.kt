@@ -2878,7 +2878,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
             val bracket = acquisition.bracket
             val hdrSession = session ?: error("HDR session is unavailable")
             val fusionJob = currentCoroutineContext()[Job]
-            val decoded = HdrBracketPipeline.collect(
+            val decoded = HdrBracketPipeline.collect<HdrFusionPolicy.Exposure, DecodedHdrFrame>(
                 exposures = bracket,
                 capture = { exposure ->
                     ensureHdrOwned()
