@@ -80,6 +80,7 @@ import androidx.core.view.isInvisible
 import androidx.core.view.isVisible
 import androidx.core.view.updateLayoutParams
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.Observer
 import androidx.lifecycle.asFlow
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
@@ -728,10 +729,6 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                     // Reveal the freshly bound preview
                     hidePreviewBlur()
 
-                    // The Pro toolbar stays closed until its viewfinder is loaded
-                    proToolbarReveal.onPreviewReady()
-                    revealProToolbarIfReady()
-
                     // Show grid in step with the preview reveal
                     gridView.animate().cancel()
                     gridView.animate()
@@ -1062,6 +1059,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
             viewModel.cameraConfiguration.collectLatest { configuration ->
                 val bindingRevision = viewModel.beginCameraBinding(configuration)
                     ?: return@collectLatest
+                var bindingPreviewObserver: Observer<PreviewView.StreamState>? = null
 
                 try {
                     proToolbarReveal.onBindingAttemptStarted()
@@ -1143,6 +1141,20 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                             control.setCaptureRequestOptions(options).await()
 
                             viewModel.onCaptureRequestApplied(currentState.revision)
+
+                            if (bindingPreviewObserver == null) {
+                                val observer = Observer<PreviewView.StreamState> { state ->
+                                    if (state == PreviewView.StreamState.STREAMING) {
+                                        proToolbarReveal.onPreviewReady(bindingRevision)
+                                        revealProToolbarIfReady()
+                                    }
+                                }
+                                bindingPreviewObserver = observer
+                                viewFinder.previewStreamState.observe(
+                                    this@CameraActivity,
+                                    observer,
+                                )
+                            }
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: Exception) {
@@ -1159,6 +1171,9 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                         }
                     }
                 } finally {
+                    bindingPreviewObserver?.let {
+                        viewFinder.previewStreamState.removeObserver(it)
+                    }
                     viewModel.endCameraBinding(bindingRevision)
                     proToolbarReveal.onBindingInvalidated(bindingRevision)
                 }

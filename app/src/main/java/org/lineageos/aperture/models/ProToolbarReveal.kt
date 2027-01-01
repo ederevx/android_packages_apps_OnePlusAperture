@@ -58,8 +58,10 @@ class ProToolbarReveal {
         }
     }
 
-    fun onPreviewReady() {
-        val revision = currentBindingRevision ?: return
+    fun onPreviewReady(revision: Long) {
+        if (revision != currentBindingRevision) {
+            return
+        }
         readyBindingRevision = revision
     }
 

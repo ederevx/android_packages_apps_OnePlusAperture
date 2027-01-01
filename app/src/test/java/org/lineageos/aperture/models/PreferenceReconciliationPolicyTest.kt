@@ -11,7 +11,7 @@ import org.junit.Test
 
 class PreferenceReconciliationPolicyTest {
     @Test
-    fun preferenceChangeSurvivesRebindLongerThan500ms() {
+    fun rejectsStoppingState() {
         assertFalse(
             PreferenceReconciliationPolicy.canApply(
                 cameraState = CameraState.IDLE,
@@ -20,18 +20,10 @@ class PreferenceReconciliationPolicyTest {
                 cameraMode = CameraMode.VIDEO,
             ),
         )
-        assertTrue(
-            PreferenceReconciliationPolicy.canApply(
-                cameraState = CameraState.IDLE,
-                stopping = false,
-                slowMotionRecording = false,
-                cameraMode = CameraMode.VIDEO,
-            ),
-        )
     }
 
     @Test
-    fun preferenceChangeDuringRecordingAppliesAfterIdle() {
+    fun rejectsNonIdleRecordingState() {
         assertFalse(
             PreferenceReconciliationPolicy.canApply(
                 cameraState = CameraState.RECORDING_VIDEO,
@@ -40,34 +32,10 @@ class PreferenceReconciliationPolicyTest {
                 cameraMode = CameraMode.VIDEO,
             ),
         )
-        assertTrue(
-            PreferenceReconciliationPolicy.canApply(
-                cameraState = CameraState.IDLE,
-                stopping = false,
-                slowMotionRecording = false,
-                cameraMode = CameraMode.VIDEO,
-            ),
-        )
     }
 
     @Test
-    fun supersededObserverCannotClearNewToggleGuard() {
-        assertFalse(
-            PreferenceReconciliationPolicy.shouldClearToggleGuard(
-                observerGeneration = 1L,
-                activeGeneration = 2L,
-            ),
-        )
-        assertTrue(
-            PreferenceReconciliationPolicy.shouldClearToggleGuard(
-                observerGeneration = 2L,
-                activeGeneration = 2L,
-            ),
-        )
-    }
-
-    @Test
-    fun cameraSwitchReconcilesLatestPreference() {
+    fun rejectsSlowMotionRecordingState() {
         assertFalse(
             PreferenceReconciliationPolicy.canApply(
                 cameraState = CameraState.IDLE,
@@ -76,18 +44,10 @@ class PreferenceReconciliationPolicyTest {
                 cameraMode = CameraMode.VIDEO,
             ),
         )
-        assertTrue(
-            PreferenceReconciliationPolicy.canApply(
-                cameraState = CameraState.IDLE,
-                stopping = false,
-                slowMotionRecording = false,
-                cameraMode = CameraMode.VIDEO,
-            ),
-        )
     }
 
     @Test
-    fun slowMotionExitReconcilesPendingPreference() {
+    fun rejectsSlowMotionMode() {
         assertFalse(
             PreferenceReconciliationPolicy.canApply(
                 cameraState = CameraState.IDLE,
@@ -96,6 +56,22 @@ class PreferenceReconciliationPolicyTest {
                 cameraMode = CameraMode.SLOW_MOTION,
             ),
         )
+    }
+
+    @Test
+    fun rejectsMissingCameraMode() {
+        assertFalse(
+            PreferenceReconciliationPolicy.canApply(
+                cameraState = CameraState.IDLE,
+                stopping = false,
+                slowMotionRecording = false,
+                cameraMode = null,
+            ),
+        )
+    }
+
+    @Test
+    fun acceptsIdleOrdinaryMode() {
         assertTrue(
             PreferenceReconciliationPolicy.canApply(
                 cameraState = CameraState.IDLE,
@@ -104,20 +80,32 @@ class PreferenceReconciliationPolicyTest {
                 cameraMode = CameraMode.VIDEO,
             ),
         )
+        assertTrue(
+            PreferenceReconciliationPolicy.canApply(
+                cameraState = CameraState.IDLE,
+                stopping = false,
+                slowMotionRecording = false,
+                cameraMode = CameraMode.PHOTO,
+            ),
+        )
     }
 
     @Test
-    fun rapidDoubleTapProducesOneEffectiveToggle() {
+    fun staleObserverCannotClearNewToggleGuard() {
         assertFalse(
             PreferenceReconciliationPolicy.shouldClearToggleGuard(
-                observerGeneration = 0L,
-                activeGeneration = 1L,
+                observerGeneration = 1L,
+                activeGeneration = 2L,
             ),
         )
+    }
+
+    @Test
+    fun currentObserverClearsToggleGuard() {
         assertTrue(
             PreferenceReconciliationPolicy.shouldClearToggleGuard(
-                observerGeneration = 1L,
-                activeGeneration = 1L,
+                observerGeneration = 2L,
+                activeGeneration = 2L,
             ),
         )
     }

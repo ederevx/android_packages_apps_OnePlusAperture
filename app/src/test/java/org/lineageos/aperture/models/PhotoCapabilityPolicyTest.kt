@@ -276,4 +276,42 @@ class PhotoCapabilityPolicyTest {
             ),
         )
     }
+
+    @Test
+    fun enablingExtensionWhileUltraHdrSelectedFallsBackToJpeg() {
+        assertEquals(
+            PhotoOutputFormat.JPEG,
+            PhotoCapabilityPolicy.photoOutputFormat(
+                isPro = false,
+                inSingleCapture = false,
+                enableRawImageCapture = false,
+                disableJpegWithRaw = false,
+                usePhotoJpegUltraHdr = true,
+                extensionMode = ExtensionMode.NIGHT,
+                supported = setOf(
+                    PhotoOutputFormat.JPEG,
+                    PhotoOutputFormat.JPEG_ULTRA_HDR,
+                ),
+            ),
+        )
+    }
+
+    @Test
+    fun disablingExtensionRestoresPersistedUltraHdrPreference() {
+        assertEquals(
+            PhotoOutputFormat.JPEG_ULTRA_HDR,
+            PhotoCapabilityPolicy.photoOutputFormat(
+                isPro = false,
+                inSingleCapture = false,
+                enableRawImageCapture = false,
+                disableJpegWithRaw = false,
+                usePhotoJpegUltraHdr = true,
+                extensionMode = ExtensionMode.NONE,
+                supported = setOf(
+                    PhotoOutputFormat.JPEG,
+                    PhotoOutputFormat.JPEG_ULTRA_HDR,
+                ),
+            ),
+        )
+    }
 }
