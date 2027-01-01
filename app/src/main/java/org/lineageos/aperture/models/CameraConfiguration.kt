@@ -111,6 +111,7 @@ sealed interface CameraConfiguration {
         val videoDynamicRange: VideoDynamicRange,
         val videoMirrorMode: VideoMirrorMode,
         val enableVideoStabilization: Boolean,
+        val vendorHdrEnabled: Boolean = false,
         val slowMotionProfile: SlowMotionProfile? = null,
     ) : CameraConfiguration {
         init {

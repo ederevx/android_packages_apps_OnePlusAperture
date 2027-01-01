@@ -21,6 +21,7 @@ android_app {
     overrides: ["Camera2"],
 
     use_embedded_native_libs: true,
+    jni_libs: ["libaperturehdr"],
 
     required: [
         "ApertureFrameworksBaseOverlay",

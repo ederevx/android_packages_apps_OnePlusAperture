@@ -114,6 +114,8 @@ import org.lineageos.aperture.models.SlowMotionOptions
 import org.lineageos.aperture.models.SlowMotionProfile
 import org.lineageos.aperture.models.ThermalStatus
 import org.lineageos.aperture.models.TimerMode
+import org.lineageos.aperture.models.VendorVideoHdrPolicy
+import org.lineageos.aperture.models.VideoDynamicRange
 import org.lineageos.aperture.qr.QrImageAnalyzer
 import org.lineageos.aperture.repositories.CameraRepository
 import org.lineageos.aperture.utils.CameraSoundsUtils
@@ -1214,7 +1216,8 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
                     cameraConfiguration.videoQuality
                 ] ?: error("Video quality not supported")
 
-                videoQualityInfo.supportedDynamicRanges.size > 1
+                videoQualityInfo.supportedDynamicRanges.size > 1 &&
+                    !cameraConfiguration.vendorHdrEnabled
             }
 
             else -> false
@@ -1256,6 +1259,53 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
                 visible = false,
                 enabled = false,
                 requested = false,
+            ),
+        )
+
+    data class VideoVendorHdrUiState(
+        val visible: Boolean,
+        val enabled: Boolean,
+        val selected: Boolean,
+    )
+
+    val videoVendorHdrUiState = combine(
+        cameraConfiguration,
+        cameraState,
+        isSlowMotionActive,
+        isStoppingVideoRecording,
+        videoRecordingIsSlowMotion,
+    ) { configuration, state, slowMotionActive, stopping, recordingSlowMotion ->
+        val video = configuration as? CameraConfiguration.Video
+        val visible = video != null &&
+            video.cameraMode == CameraMode.VIDEO &&
+            video.camera.supportsVendorVideoHdr &&
+            !slowMotionActive &&
+            !recordingSlowMotion
+        val selected = video?.vendorHdrEnabled == true
+        val enabled = visible &&
+            video?.videoDynamicRange == VideoDynamicRange.SDR &&
+            VendorVideoHdrPolicy.toggleEnabled(
+                visible = true,
+                cameraState = state,
+                stopping = stopping,
+                toggleInFlight = false,
+            )
+        VideoVendorHdrUiState(
+            visible = visible,
+            enabled = enabled,
+            selected = selected,
+        )
+    }.combine(preferenceToggleGuard.inFlight) { uiState, toggleInFlight ->
+        uiState.copy(enabled = uiState.enabled && !toggleInFlight)
+    }
+        .flowOn(Dispatchers.IO)
+        .stateIn(
+            viewModelScope,
+            started = SharingStarted.WhileSubscribed(),
+            initialValue = VideoVendorHdrUiState(
+                visible = false,
+                enabled = false,
+                selected = false,
             ),
         )
 
@@ -1535,6 +1585,7 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
                     preferencesRepository.enableRawImageCapture,
                     preferencesRepository.disableJpegWithRaw,
                     preferencesRepository.videoStabilization,
+                    preferencesRepository.vendorVideoHdr,
                     preferencesRepository.videoMirrorMode,
                     preferencesRepository.edgeMode,
                     preferencesRepository.noiseReductionMode,
@@ -2773,6 +2824,29 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
     }
 
     /**
+     * Toggle vendor in-sensor video HDR for ordinary SDR Video.
+     */
+    fun toggleVendorVideoHdr(): Boolean {
+        val video = _cameraConfiguration.value as? CameraConfiguration.Video ?: return false
+
+        if (video.cameraMode != CameraMode.VIDEO ||
+            !video.camera.supportsVendorVideoHdr ||
+            video.videoDynamicRange != VideoDynamicRange.SDR ||
+            isSlowMotionOwned ||
+            isStoppingVideoRecording.value ||
+            preferenceToggleGuard.isInFlight ||
+            !canRestartCamera()
+        ) {
+            return false
+        }
+
+        preferenceToggleGuard.beginToggle()
+        preferencesRepository.vendorVideoHdr.value =
+            !preferencesRepository.vendorVideoHdr.value
+        return true
+    }
+
+    /**
      * Cycle the extension mode.
      */
     fun cycleExtensionMode(): Boolean {
@@ -2842,11 +2916,15 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
                 videoQualityInfo.supportedFrameRates.contains(it)
             } ?: videoQualityInfo.supportedFrameRates.firstOrNull()
 
-            val videoDynamicRange = cameraConfiguration.videoDynamicRange.takeIf {
-                videoQualityInfo.supportedDynamicRanges.contains(it)
-            } ?: videoQualityInfo.supportedDynamicRanges.firstOrNull() ?: error(
-                "No video dynamic range supported by the camera"
-            )
+            val videoDynamicRange = if (cameraConfiguration.vendorHdrEnabled) {
+                VideoDynamicRange.SDR
+            } else {
+                cameraConfiguration.videoDynamicRange.takeIf {
+                    videoQualityInfo.supportedDynamicRanges.contains(it)
+                } ?: videoQualityInfo.supportedDynamicRanges.firstOrNull() ?: error(
+                    "No video dynamic range supported by the camera"
+                )
+            }
 
             preferencesRepository.videoQuality.value = videoQuality
 
@@ -2944,7 +3022,11 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
     /**
      * Cycle the video dynamic range.
      */
-    fun cycleVideoDynamicRange() =
+    fun cycleVideoDynamicRange() {
+        if ((_cameraConfiguration.value as? CameraConfiguration.Video)?.vendorHdrEnabled == true) {
+            return
+        }
+
         updateConfiguration<CameraConfiguration.Video> { cameraConfiguration ->
             val videoQualityInfo = cameraConfiguration.camera.supportedVideoQualities[
                 cameraConfiguration.videoQuality
@@ -2962,6 +3044,7 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
                 videoDynamicRange = videoDynamicRange,
             )
         }
+    }
 
     /**
      * Toggle the video microphone status.
@@ -3591,6 +3674,15 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
             } ?: videoQualityInfo.supportedDynamicRanges.firstOrNull() ?: error(
                 "No video dynamic range supported by the camera"
             )
+            val vendorHdrSupported = VendorVideoHdrPolicy.supports(
+                cameraMode = cameraMode,
+                dynamicRange = videoDynamicRange,
+                cameraSupportsVendorVideoHdr = camera.supportsVendorVideoHdr,
+            )
+            val vendorHdrEnabled = VendorVideoHdrPolicy.effective(
+                requested = preferencesRepository.vendorVideoHdr.value,
+                supports = vendorHdrSupported,
+            )
 
             CameraConfiguration.Video(
                 camera = camera,
@@ -3601,6 +3693,7 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
                 videoDynamicRange = videoDynamicRange,
                 videoMirrorMode = preferencesRepository.videoMirrorMode.value,
                 enableVideoStabilization = preferencesRepository.videoStabilization.value,
+                vendorHdrEnabled = vendorHdrEnabled,
             )
         }
 

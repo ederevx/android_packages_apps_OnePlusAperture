@@ -27,6 +27,7 @@ enum class ModeChrome(val inOptionsPalette: Boolean) {
     VIDEO_QUALITY_BUTTON(true),
     VIDEO_FRAME_RATE_BUTTON(true),
     VIDEO_DYNAMIC_RANGE_BUTTON(true),
+    VIDEO_VENDOR_HDR_BUTTON(true),
     VIDEO_STABILIZATION_BUTTON(true),
     MIC_BUTTON(true),
     TIMER_BUTTON(true),
@@ -58,6 +59,7 @@ enum class ModeChrome(val inOptionsPalette: Boolean) {
                     add(VIDEO_FRAME_RATE_BUTTON)
                     add(VIDEO_DYNAMIC_RANGE_BUTTON)
                     if (mode == CameraMode.VIDEO) {
+                        add(VIDEO_VENDOR_HDR_BUTTON)
                         add(VIDEO_STABILIZATION_BUTTON)
                     }
                     add(MIC_BUTTON)

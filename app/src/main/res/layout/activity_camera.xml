@@ -248,6 +248,13 @@
                 android:text="@string/video_dynamic_range_sdr" />
 
             <Button
+                android:id="@+id/videoVendorHdrButton"
+                style="@style/Theme.Aperture.Camera.SecondaryTopBarButton"
+                android:drawableTop="@drawable/ic_hdr_off"
+                android:text="@string/video_vendor_hdr_off"
+                android:visibility="gone" />
+
+            <Button
                 android:id="@+id/videoStabilizationButton"
                 style="@style/Theme.Aperture.Camera.SecondaryTopBarButton"
                 android:drawableTop="@drawable/ic_video_stabilization_off"

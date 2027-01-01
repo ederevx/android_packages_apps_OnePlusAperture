@@ -59,6 +59,18 @@ fun CaptureRequestOptions.Builder.setVideoStabilizationMode(
 )
 
 @androidx.camera.camera2.interop.ExperimentalCamera2Interop
+fun CaptureRequestOptions.Builder.setVideoHdrMode(
+    enabled: Boolean?,
+) = setOrClearCaptureRequestOption(
+    QcCamera3VendorTags.VIDEO_HDR_MODE,
+    when (enabled) {
+        true -> QcCamera3VendorTags.VIDEO_HDR_MODE_ON
+        false -> QcCamera3VendorTags.VIDEO_HDR_MODE_OFF
+        null -> null
+    }
+)
+
+@androidx.camera.camera2.interop.ExperimentalCamera2Interop
 fun CaptureRequestOptions.Builder.setEdgeMode(
     edgeMode: EdgeMode?
 ) = setOrClearCaptureRequestOption(

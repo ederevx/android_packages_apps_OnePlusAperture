@@ -32,6 +32,15 @@ internal object QcCamera3VendorTags {
         IntArray::class.java,
     )
 
+    /** Video HDR mode request tag (QCamera3VendorTags: video_hdr_mode.vhdr_mode). */
+    val VIDEO_HDR_MODE = CaptureRequest.Key(
+        "org.codeaurora.qcamera3.video_hdr_mode.vhdr_mode",
+        Int::class.javaObjectType,
+    )
+
+    const val VIDEO_HDR_MODE_OFF = 0
+    const val VIDEO_HDR_MODE_ON = 1
+
     /** iso_available_modes starts with 0 auto and 1 deblur before ISO values. */
     const val MIN_ISO_MODE = 2
 

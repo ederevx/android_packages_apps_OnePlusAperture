@@ -133,6 +133,7 @@ import org.lineageos.aperture.ext.setManualControls
 import org.lineageos.aperture.ext.setNoiseReductionMode
 import org.lineageos.aperture.ext.setPadding
 import org.lineageos.aperture.ext.setShadingMode
+import org.lineageos.aperture.ext.setVideoHdrMode
 import org.lineageos.aperture.ext.setVideoStabilizationMode
 import org.lineageos.aperture.ext.slideDown
 import org.lineageos.aperture.ext.slideUp
@@ -267,6 +268,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
     private val videoQualityButton by lazy { findViewById<Button>(R.id.videoQualityButton) }
     private val videoRecordingStateButton by lazy { findViewById<ImageButton>(R.id.videoRecordingStateButton) }
     private val videoDynamicRangeButton by lazy { findViewById<Button>(R.id.videoDynamicRangeButton) }
+    private val videoVendorHdrButton by lazy { findViewById<Button>(R.id.videoVendorHdrButton) }
     private val videoStabilizationButton by lazy { findViewById<Button>(R.id.videoStabilizationButton) }
     private val viewFinder by lazy { findViewById<PreviewView>(R.id.viewFinder) }
     private val viewFinderFocus by lazy { findViewById<ImageView>(R.id.viewFinderFocus) }
@@ -720,6 +722,9 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         }
         videoDynamicRangeButton.setOnClickListener {
             if (!viewModel.isSlowMotionOwned) viewModel.cycleVideoDynamicRange()
+        }
+        videoVendorHdrButton.setOnClickListener {
+            viewModel.toggleVendorVideoHdr()
         }
         videoStabilizationButton.setOnClickListener {
             viewModel.toggleVideoStabilization()
@@ -2111,6 +2116,41 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         launch {
             viewModel.isVideoDynamicRangeButtonEnabled.collectLatest { isVideoDynamicRangeButtonEnabled ->
                 videoDynamicRangeButton.isEnabled = isVideoDynamicRangeButtonEnabled
+            }
+        }
+
+        launch {
+            combine(
+                viewModel.videoVendorHdrUiState,
+                displayedCameraMode,
+            ) { state, mode -> state to mode }.collectLatest { (state, mode) ->
+                val visible = mode == CameraMode.VIDEO && state.visible
+                videoVendorHdrButton.isVisible = visible
+                videoVendorHdrButton.isEnabled = visible && state.enabled
+                if (!visible) {
+                    return@collectLatest
+                }
+
+                videoVendorHdrButton.setCompoundDrawablesWithIntrinsicBounds(
+                    0,
+                    if (state.selected) R.drawable.ic_hdr_on else R.drawable.ic_hdr_off,
+                    0,
+                    0,
+                )
+                videoVendorHdrButton.setText(
+                    if (state.selected) {
+                        R.string.video_vendor_hdr_on
+                    } else {
+                        R.string.video_vendor_hdr_off
+                    }
+                )
+                videoVendorHdrButton.contentDescription = getString(
+                    if (state.selected) {
+                        R.string.video_vendor_hdr_on_description
+                    } else {
+                        R.string.video_vendor_hdr_off_description
+                    }
+                )
             }
         }
 
@@ -3539,6 +3579,11 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
 
         val options = configuration.camera2Options
         val video = configuration as? CameraConfiguration.Video
+        val vendorHdrMode: Boolean? = video
+            ?.takeIf {
+                it.camera.supportsVendorVideoHdr && it.cameraMode == CameraMode.VIDEO
+            }
+            ?.vendorHdrEnabled
         val repeatingControls = repeatingManualControls(
             configuration,
             manualControls,
@@ -3556,6 +3601,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                     )
                 }
             )
+            .setVideoHdrMode(vendorHdrMode)
             .setEdgeMode(options.edgeMode)
             .setNoiseReductionMode(options.noiseReductionMode)
             .setShadingMode(options.shadingMode)
@@ -3838,6 +3884,8 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         aspectRatioButton.isVisible = ModeChrome.ASPECT_RATIO_BUTTON in chrome
         videoDynamicRangeButton.isVisible =
             ModeChrome.VIDEO_DYNAMIC_RANGE_BUTTON in chrome
+        videoVendorHdrButton.isVisible =
+            ModeChrome.VIDEO_VENDOR_HDR_BUTTON in chrome
         micButton.isVisible = ModeChrome.MIC_BUTTON in chrome
 
         if (ModeChrome.PHOTO_ULTRA_HDR_BUTTON !in chrome) {
@@ -3848,6 +3896,9 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         }
         if (ModeChrome.VIDEO_STABILIZATION_BUTTON !in chrome) {
             videoStabilizationButton.isVisible = false
+        }
+        if (ModeChrome.VIDEO_VENDOR_HDR_BUTTON !in chrome) {
+            videoVendorHdrButton.isVisible = false
         }
 
         timerButton.isVisible = ModeChrome.TIMER_BUTTON in chrome

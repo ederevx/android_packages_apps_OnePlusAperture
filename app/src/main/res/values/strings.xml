@@ -341,6 +341,10 @@
     <string name="video_dynamic_range_hdr10_plus_short" translatable="false">HDR10+</string>
     <string name="video_dynamic_range_dolby_vision_10_short" translatable="false">DV 10</string>
     <string name="video_dynamic_range_dolby_vision_8_short" translatable="false">DV 8</string>
+    <string name="video_vendor_hdr_on" translatable="false">HDR ON</string>
+    <string name="video_vendor_hdr_off" translatable="false">HDR OFF</string>
+    <string name="video_vendor_hdr_on_description">In-sensor HDR enabled (tone-mapped to 8-bit SDR). Tap to disable.</string>
+    <string name="video_vendor_hdr_off_description">In-sensor HDR disabled. Tap to enable.</string>
 
     <!-- Video mirror mode -->
     <string name="video_mirror_mode_off">Off</string>

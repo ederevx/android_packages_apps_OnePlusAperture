@@ -30,6 +30,7 @@ import androidx.core.util.toClosedRange
 import androidx.lifecycle.asFlow
 import org.lineageos.aperture.ext.getSupportedModes
 import org.lineageos.aperture.repositories.OverlaysRepository
+import org.lineageos.aperture.utils.HdrFusion
 import java.util.SortedMap
 import kotlin.reflect.safeCast
 
@@ -47,6 +48,7 @@ class Camera private constructor(
     additionalVideoFrameRates: Map<Quality, Map<FrameRate, Boolean>>,
     val supportedExtensionModes: Set<Int>,
     availableCaptureRequestKeys: Set<CaptureRequest.Key<*>>,
+    val supportsVendorVideoHdr: Boolean,
 ) {
     /**
      * The [androidx.camera.core.CameraSelector] for this camera.
@@ -132,7 +134,8 @@ class Camera private constructor(
     }
 
     val supportsHdrFusionPhoto: Boolean by lazy {
-        cameraFacing == CameraFacing.BACK &&
+        HdrFusion.isAvailable &&
+            cameraFacing == CameraFacing.BACK &&
             manualExposureLimits != null &&
             supportsHdrPhotoAutoFocus &&
             supportsHdrPhotoAwbLock &&
@@ -575,6 +578,9 @@ class Camera private constructor(
             val supportedExtensionModes = extensionsManager.getSupportedModes(
                 cameraXCameraInfo.cameraSelector
             )
+            val supportsVendorVideoHdr =
+                overlaysRepository.vendorVideoHdrCameraIds.contains(cameraId) &&
+                    cameraXCameraInfo.lensFacing == CameraSelector.LENS_FACING_BACK
 
             return Camera(
                 cameraXCameraInfo,
@@ -582,6 +588,7 @@ class Camera private constructor(
                 additionalVideoFrameRates,
                 supportedExtensionModes,
                 availableCaptureRequestKeys,
+                supportsVendorVideoHdr,
             )
         }
     }

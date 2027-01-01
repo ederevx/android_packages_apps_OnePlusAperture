@@ -317,6 +317,14 @@ class PreferencesRepository(
     ).asPreferenceHolder()
 
     /**
+     * Whether vendor in-sensor video HDR (tone-mapped to 8-bit SDR) is requested.
+     */
+    val vendorVideoHdr = primitivePreference(
+        key = "vendor_video_hdr",
+        defaultValue = false,
+    ).asPreferenceHolder()
+
+    /**
      * Desired [EdgeMode].
      */
     val edgeMode = enumPreference(

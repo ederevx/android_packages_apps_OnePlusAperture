@@ -1,0 +1,21 @@
+//
+// SPDX-FileCopyrightText: The LineageOS Project
+// SPDX-License-Identifier: Apache-2.0
+//
+
+cc_library_shared {
+    name: "libaperturehdr",
+    srcs: [
+        "hdr_fusion_core.cpp",
+        "hdr_fusion_jni.cpp",
+    ],
+    cpp_std: "c++17",
+    cppflags: [
+        "-fno-fast-math",
+        "-ffp-contract=off",
+    ],
+    stl: "none",
+    shared_libs: ["libm"],
+    sdk_version: "37",
+    min_sdk_version: "26",
+}

@@ -40,6 +40,7 @@ class ModeChromeTest {
                 ModeChrome.VIDEO_QUALITY_BUTTON,
                 ModeChrome.VIDEO_FRAME_RATE_BUTTON,
                 ModeChrome.VIDEO_DYNAMIC_RANGE_BUTTON,
+                ModeChrome.VIDEO_VENDOR_HDR_BUTTON,
                 ModeChrome.VIDEO_STABILIZATION_BUTTON,
                 ModeChrome.MIC_BUTTON,
                 ModeChrome.TIMER_BUTTON,
@@ -56,6 +57,7 @@ class ModeChromeTest {
         assertTrue(ModeChrome.VIDEO_QUALITY_BUTTON in chrome)
         assertTrue(ModeChrome.VIDEO_FRAME_RATE_BUTTON in chrome)
         assertTrue(ModeChrome.VIDEO_DYNAMIC_RANGE_BUTTON in chrome)
+        assertFalse(ModeChrome.VIDEO_VENDOR_HDR_BUTTON in chrome)
         assertFalse(ModeChrome.VIDEO_STABILIZATION_BUTTON in chrome)
         assertTrue(ModeChrome.MIC_BUTTON in chrome)
         assertFalse(ModeChrome.LENS_SELECTOR in chrome)
