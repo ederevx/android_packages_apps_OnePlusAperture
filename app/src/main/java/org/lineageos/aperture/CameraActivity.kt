@@ -23,11 +23,13 @@ import android.graphics.drawable.AnimatedVectorDrawable
 import android.graphics.drawable.ColorDrawable
 import android.icu.text.DecimalFormat
 import android.net.Uri
+import android.hardware.camera2.CameraManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.Message
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.util.Log
 import android.view.GestureDetector
@@ -153,6 +155,7 @@ import org.lineageos.aperture.models.FlashMode
 import org.lineageos.aperture.models.GestureAction
 import org.lineageos.aperture.models.GridMode
 import org.lineageos.aperture.models.HardwareKey
+import org.lineageos.aperture.models.HdrBurstPolicy
 import org.lineageos.aperture.models.HdrFusionPolicy
 import org.lineageos.aperture.models.HdrProcessingConfig
 import org.lineageos.aperture.models.ManualControlPresets
@@ -192,6 +195,8 @@ import org.lineageos.aperture.ui.views.VerticalSlider
 import org.lineageos.aperture.utils.ExifUtils
 import org.lineageos.aperture.utils.GoogleLensUtils
 import org.lineageos.aperture.utils.HdrBracketPipeline
+import org.lineageos.aperture.utils.HdrBurstCollector
+import org.lineageos.aperture.utils.HdrCamera2Session
 import org.lineageos.aperture.utils.HdrFusion
 import org.lineageos.aperture.utils.HdrPhotoCaptureHandler
 import org.lineageos.aperture.utils.HdrPhotoRequest
@@ -321,8 +326,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
 
     private data class PendingHdrRelease(
         val revision: Long,
-        val provider: androidx.camera.lifecycle.ProcessCameraProvider,
-        val session: HdrPhotoSession,
+        val release: suspend () -> Boolean,
     )
     private var pendingHdrRelease: PendingHdrRelease? = null
     private val hdrPhotoReleasePolicy = ManualPhotoReleasePolicy()
@@ -341,6 +345,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         val sampleSize: Int,
         val exposureTimeNs: Long?,
         val sensitivity: Int,
+        val sensorTimestampNs: Long? = null,
     )
 
     private object DiscardHdrOutput : OutputStream() {
@@ -2720,6 +2725,13 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         var ordinaryDetached = false
         var callbackStarted = false
         var callbackFinished = false
+        var camera2Session: HdrCamera2Session? = null
+        var burstCollector: HdrBurstCollector? = null
+        val hdrStartMs = SystemClock.elapsedRealtime()
+        val hdrTimings = LinkedHashMap<String, Any>()
+        fun recordTiming(name: String) {
+            hdrTimings[name] = SystemClock.elapsedRealtime() - hdrStartMs
+        }
 
         fun forwardError(exception: ImageCaptureException) {
             if (!callbackFinished) {
@@ -2800,6 +2812,11 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                     it,
                 )
             }
+            val conservativeBurstSelection = HdrBurstPolicy.select(
+                request.configuration.camera.hdrBurstPolicyInputs(
+                    request.configuration.photoAspectRatio,
+                )
+            )
             hdrPreviewRestoration.coverForCapture(request.requestRevision)
             showPreviewBlur()
             gridView.animate().cancel()
@@ -2809,6 +2826,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
             screenFlashView.setController(null)
             viewFinder.controller = null
             viewModel.cameraController.unbind()
+            recordTiming("ordinary_detach")
 
             suspend fun ensureHdrOwned() {
                 currentCoroutineContext().ensureActive()
@@ -2873,34 +2891,173 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                 return HdrAcquisition(orientation, bracket)
             }
 
-            val acquisition = bindAndMeter()
-            val outputOrientation = acquisition.orientation
-            val bracket = acquisition.bracket
-            val hdrSession = session ?: error("HDR session is unavailable")
             val fusionJob = currentCoroutineContext()[Job]
-            val decoded = HdrBracketPipeline.collect<HdrFusionPolicy.Exposure, DecodedHdrFrame>(
-                exposures = bracket.exposures,
-                capture = { exposure ->
+            var acquisition: HdrAcquisition? = null
+            var decodedFrames: List<DecodedHdrFrame>? = null
+            var usedBurstBackend = false
+
+            if (conservativeBurstSelection != null) {
+                val cameraManager = getSystemService(CameraManager::class.java)
+                    ?: error("CameraManager is unavailable")
+                val burst = HdrCamera2Session(
+                    cameraManager,
+                    request.configuration.camera.cameraId,
+                    request.configuration.camera.availableCaptureRequestKeys,
+                    conservativeBurstSelection,
+                    request,
+                )
+                camera2Session = burst
+                try {
                     ensureHdrOwned()
-                    hdrSession.applyOptions(hdrSession.exposureOptions(exposure))
+                    val burstStartMs = SystemClock.elapsedRealtime()
+                    val metering = burst.openAndMeter()
+                    burst.openedAtMs?.let { opened ->
+                        hdrTimings["camera_open"] =
+                            (opened - burstStartMs).coerceAtLeast(0L)
+                    }
+                    burst.meteredAtMs?.let { metered ->
+                        hdrTimings["metering"] = (metered -
+                            (burst.openedAtMs ?: burstStartMs)).coerceAtLeast(0L)
+                    }
                     ensureHdrOwned()
-                    captureHdrFrame(hdrSession)
-                },
-                decode = { frameIndex, frameBytes, first ->
-                    decodeHdrFrame(
-                        frameIndex,
-                        frameBytes,
-                        first,
-                        bracket.exposures[frameIndex],
+                    val limits = request.configuration.camera.manualExposureLimits
+                        ?: error("Manual exposure limits are unavailable")
+                    val bracket = HdrFusionPolicy.plan(
+                        baseExposureTimeNs = metering.exposureTimeNs,
+                        baseSensitivity = metering.sensitivity,
+                        exposureRangeNs = limits.exposureTimeNs,
+                        sensitivityRange = limits.sensitivity,
+                        maxFrameDurationNs = limits.maxFrameDurationNs,
+                    ) ?: error("Unable to plan HDR exposure bracket")
+                    val actualSelection = HdrBurstPolicy.select(
+                        request.configuration.camera.hdrBurstPolicyInputs(
+                            request.configuration.photoAspectRatio,
+                            bracket.exposures,
+                        )
                     )
-                },
-                onAcquisitionComplete = {
-                    ensureHdrOwned()
-                    val released = releaseHdrSession(resolvedProvider, hdrSession)
-                    check(released) { "Unable to release HDR acquisition session" }
-                    session = null
-                },
-            )
+                    if (actualSelection == null) {
+                        val released = burst.closeAndAwait()
+                        if (released) {
+                            camera2Session = null
+                        } else {
+                            error("Unable to release HDR Camera2 session")
+                        }
+                        recordTiming("session_closed")
+                    } else {
+                        ensureHdrOwned()
+                        ensureStarted()
+                        val submitStartMs = SystemClock.elapsedRealtime()
+                        val collector = burst.submit(bracket)
+                        hdrTimings["burst_submit"] =
+                            SystemClock.elapsedRealtime() - submitStartMs
+                        burstCollector = collector
+                        usedBurstBackend = true
+                        acquisition = HdrAcquisition(metering.orientation, bracket)
+                        val decodedBurst =
+                            HdrBracketPipeline.collectBurst<DecodedHdrFrame>(
+                                count = bracket.exposures.size,
+                                awaitFrame = { index ->
+                                    collector.awaitFrame(index)
+                                },
+                                decode = { index, frame, first ->
+                                    decodeHdrFrame(
+                                        index,
+                                        frame.jpeg,
+                                        first,
+                                        bracket.exposures[index],
+                                        frame.result.exposureTimeNs,
+                                        frame.result.sensitivity,
+                                        frame.result.timestampNs,
+                                    )
+                                },
+                                onAcquisitionComplete = {
+                                    recordTiming("last_jpeg_received")
+                                    ensureHdrOwned()
+                                    val released = burst.closeAndAwait()
+                                    collector.close()
+                                    burstCollector = null
+                                    recordTiming("session_closed")
+                                    check(released) {
+                                        "Unable to release HDR acquisition session"
+                                    }
+                                    camera2Session = null
+                                },
+                            )
+                        decodedFrames = decodedBurst
+                        recordTiming("decode_complete")
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (!burst.hasSubmitted) {
+                        Log.w(LOG_TAG, "HDR Camera2 burst unavailable, using CameraX", e)
+                        val released = try {
+                            burst.closeAndAwait()
+                        } catch (releaseError: Exception) {
+                            Log.w(LOG_TAG, "Unable to close HDR Camera2 session", releaseError)
+                            false
+                        }
+                        if (!released) {
+                            throw IllegalStateException(
+                                "Unable to release HDR Camera2 session before fallback",
+                                e,
+                            )
+                        }
+                        camera2Session = null
+                        recordTiming("session_closed")
+                    } else {
+                        throw e
+                    }
+                }
+            }
+
+            if (!usedBurstBackend) {
+                ensureHdrOwned()
+                ensureStarted()
+                val fallbackStartMs = SystemClock.elapsedRealtime()
+                val fallbackAcquisition = bindAndMeter()
+                hdrTimings["metering"] = SystemClock.elapsedRealtime() - fallbackStartMs
+                acquisition = fallbackAcquisition
+                val fallbackBracket = fallbackAcquisition.bracket
+                val hdrSession = session ?: error("HDR session is unavailable")
+                val serialDecoded = HdrBracketPipeline.collect<HdrFusionPolicy.Exposure, DecodedHdrFrame>(
+                    exposures = fallbackBracket.exposures,
+                    capture = { exposure ->
+                        ensureHdrOwned()
+                        hdrSession.applyOptions(hdrSession.exposureOptions(exposure))
+                        ensureHdrOwned()
+                        captureHdrFrame(hdrSession)
+                    },
+                    decode = { frameIndex, frameBytes, first ->
+                        decodeHdrFrame(
+                            frameIndex,
+                            frameBytes,
+                            first,
+                            fallbackBracket.exposures[frameIndex],
+                        )
+                    },
+                    onAcquisitionComplete = {
+                        recordTiming("last_jpeg_received")
+                        ensureHdrOwned()
+                        val released = releaseHdrSession(resolvedProvider, hdrSession)
+                        check(released) { "Unable to release HDR acquisition session" }
+                        session = null
+                        recordTiming("session_closed")
+                    },
+                )
+                decodedFrames = serialDecoded
+                recordTiming("decode_complete")
+            }
+
+            val resolvedAcquisition = acquisition ?: error("HDR acquisition is unavailable")
+            val outputOrientation = resolvedAcquisition.orientation
+            val bracket = resolvedAcquisition.bracket
+            val decoded = decodedFrames ?: error("HDR frames are unavailable")
+            val sensorTimestamps = decoded.mapNotNull { it.sensorTimestampNs }
+            if (sensorTimestamps.isNotEmpty()) {
+                hdrTimings["first_sensor_timestamp"] = sensorTimestamps.min()
+                hdrTimings["last_sensor_timestamp"] = sensorTimestamps.max()
+            }
             val referenceDecoded = decoded.getOrNull(bracket.referenceIndex)
                 ?: error("HDR reference frame is missing")
             val referenceExposureTimeNs = referenceDecoded.exposureTimeNs
@@ -2946,6 +3103,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
             val frameHeight = firstFrame.height
             val jpegBytes = withContext(Dispatchers.Default) {
                 currentCoroutineContext().ensureActive()
+                val fusionStartMs = SystemClock.elapsedRealtime()
                 val fused = try {
                     HdrFusion.fuse(
                         frames,
@@ -2958,6 +3116,8 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                 } catch (e: InterruptedException) {
                     throw CancellationException("HDR fusion cancelled", e)
                 }
+                hdrTimings["native_fusion"] =
+                    SystemClock.elapsedRealtime() - fusionStartMs
                 currentCoroutineContext().ensureActive()
                 val fusedBitmap = Bitmap.createBitmap(
                     fused,
@@ -2967,6 +3127,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                 )
                 val orientedBitmap = applyExifOrientation(fusedBitmap, outputOrientation)
                 val jpegStream = ByteArrayOutputStream()
+                val encodeStartMs = SystemClock.elapsedRealtime()
                 try {
                     currentCoroutineContext().ensureActive()
                     if (!orientedBitmap.compress(
@@ -2980,6 +3141,8 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                 } finally {
                     orientedBitmap.recycle()
                 }
+                hdrTimings["jpeg_encode"] =
+                    SystemClock.elapsedRealtime() - encodeStartMs
                 currentCoroutineContext().ensureActive()
                 jpegStream.toByteArray()
             }
@@ -2988,6 +3151,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                 "HDR photo ownership was lost"
             }
             withContext(NonCancellable) {
+                val storageStartMs = SystemClock.elapsedRealtime()
                 val savedUri = withContext(Dispatchers.IO) {
                     StorageUtils.savePhotoJpeg(
                         applicationContext.contentResolver,
@@ -2996,6 +3160,8 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                         request.location,
                     )
                 } ?: error("Unable to save fused HDR photo")
+                hdrTimings["storage_complete"] =
+                    SystemClock.elapsedRealtime() - storageStartMs
                 forwardSaved(ImageCapture.OutputFileResults(savedUri))
             }
         } catch (e: CancellationException) {
@@ -3031,11 +3197,24 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         } finally {
             var released = true
             try {
+                val currentCamera2 = camera2Session
                 val currentSession = session
-                if (currentSession != null) {
+                if (currentCamera2 != null) {
+                    released = currentCamera2.closeAndAwait()
+                    burstCollector?.close()
+                    burstCollector = null
+                    recordTiming("session_closed")
+                    if (released) {
+                        camera2Session = null
+                    }
+                } else if (currentSession != null) {
                     val currentProvider = provider
                     if (currentProvider != null) {
                         released = releaseHdrSession(currentProvider, currentSession)
+                        if (released) {
+                            session = null
+                            recordTiming("session_closed")
+                        }
                     } else {
                         try {
                             currentSession.clearPreviewSurfaceProvider()
@@ -3051,25 +3230,44 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                 try {
                     if (released && ordinaryDetached) {
                         restoreOrdinaryPhotoPreview()
+                        recordTiming("ordinary_preview_restored")
                     }
                 } catch (e: Exception) {
                     Log.w(LOG_TAG, "Unable to restore ordinary preview after HDR photo", e)
                 } finally {
+                    if (ordinaryDetached && Log.isLoggable(LOG_TAG, Log.DEBUG)) {
+                        Log.d(
+                            LOG_TAG,
+                            "HDR timing " + hdrTimings.entries.joinToString(",") {
+                                "${it.key}=${it.value}"
+                            },
+                        )
+                    }
                     if (ownershipStarted) {
                         if (released) {
                             finishHdrPhotoRelease(request.requestRevision)
                         } else {
+                            val currentCamera2 = camera2Session
                             val currentProvider = provider
                             val currentSession = session
-                            if (currentProvider != null && currentSession != null) {
+                            if (currentCamera2 != null) {
                                 hdrPhotoReleasePolicy.recordFailedRelease(
                                     request.requestRevision,
                                 )
                                 pendingHdrRelease = PendingHdrRelease(
                                     request.requestRevision,
-                                    currentProvider,
-                                    currentSession,
+                                ) {
+                                    currentCamera2.closeAndAwait()
+                                }
+                            } else if (currentProvider != null && currentSession != null) {
+                                hdrPhotoReleasePolicy.recordFailedRelease(
+                                    request.requestRevision,
                                 )
+                                pendingHdrRelease = PendingHdrRelease(
+                                    request.requestRevision,
+                                ) {
+                                    releaseHdrSession(currentProvider, currentSession)
+                                }
                             }
                             viewModel.onHdrPhotoReleaseFailed(request.requestRevision)
                         }
@@ -3086,16 +3284,23 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         jpegBytes: ByteArray,
         first: DecodedHdrFrame?,
         planned: HdrFusionPolicy.Exposure,
+        authoritativeExposureTimeNs: Long? = null,
+        authoritativeSensitivity: Int? = null,
+        sensorTimestampNs: Long? = null,
     ): DecodedHdrFrame {
         val sampleSize = first?.sampleSize ?: calculateHdrSampleSize(jpegBytes)
         val frameExif = ExifInterface(jpegBytes.inputStream())
-        val appliedExposure = parseExposureTimeNs(
+        val exifExposure = parseExposureTimeNs(
             frameExif.getAttribute(ExifInterface.TAG_EXPOSURE_TIME)
         )
-        val appliedIso = frameExif.getAttributeInt(
+        val exifIso = frameExif.getAttributeInt(
             ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY,
             0,
         )
+        val appliedExposure = authoritativeExposureTimeNs
+            ?.takeIf { it > 0L } ?: exifExposure
+        val appliedIso = authoritativeSensitivity
+            ?.takeIf { it > 0 } ?: exifIso
         Log.d(
             LOG_TAG,
             "HDR bracket frame $frameIndex: exposure=$appliedExposure iso=$appliedIso " +
@@ -3133,6 +3338,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                 sampleSize,
                 appliedExposure,
                 appliedIso,
+                sensorTimestampNs?.takeIf { it > 0L },
             )
         } finally {
             bitmap.recycle()
@@ -3270,7 +3476,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                 pendingHdrRelease = null
                 return
             }
-            val released = releaseHdrSession(pending.provider, pending.session)
+            val released = pending.release()
             if (!released) {
                 viewModel.onHdrPhotoReleaseFailed(pending.revision)
                 return
