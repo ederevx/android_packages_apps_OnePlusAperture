@@ -35,6 +35,13 @@ class HdrFusionTest {
         assertIllegalArgument { HdrFusion.fuse(listOf(IntArray(3)), 2, 2) }
     }
 
+    @Test
+    fun rejectsOverflowingFrameDimensions() {
+        assertIllegalArgument {
+            HdrFusion.fuse(listOf(IntArray(0)), 65536, 65536)
+        }
+    }
+
     private fun assertIllegalArgument(block: () -> Unit) {
         try {
             block()

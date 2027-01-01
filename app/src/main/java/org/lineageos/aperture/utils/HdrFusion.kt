@@ -31,9 +31,14 @@ internal object HdrFusion {
     ): IntArray {
         require(width > 0 && height > 0) { "Frame dimensions must be positive" }
         require(frames.isNotEmpty()) { "At least one frame is required" }
-        val pixelCount = width * height
+        val pixelCount = width.toLong() * height.toLong()
+        require(pixelCount <= Int.MAX_VALUE) {
+            "HDR frame dimensions are too large"
+        }
         frames.forEach { frame ->
-            require(frame.size == pixelCount) { "Frame dimensions do not match" }
+            require(frame.size.toLong() == pixelCount) {
+                "Frame dimensions do not match"
+            }
         }
         if (frames.size == 1) {
             return frames[0].copyOf()
