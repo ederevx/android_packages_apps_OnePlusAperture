@@ -221,10 +221,11 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
     internal val hdrCaptureUiState = hdrCaptureController.uiState
 
     private val hdrProcessingCoordinator =
-        HdrProcessingCoordinator(applicationContext, viewModelScope)
+        HdrProcessingCoordinator.getInstance(applicationContext)
     internal val hdrProcessingUiState = hdrProcessingCoordinator.state
 
     private var activeHdrRequestId = 0L
+    private var hdrCaptureActive = false
     private val hdrRequestCounter = AtomicLong(1L)
 
     private val _slowMotionProfile = MutableStateFlow<SlowMotionProfile?>(null)
@@ -1837,8 +1838,51 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
     fun takePhoto() {
         if (cameraState.value != CameraState.IDLE ||
             !_captureRequestReady.value ||
-            manualPhotoOwnership.isOwned
+            manualPhotoOwnership.isOwned ||
+            hdrCaptureActive
         ) {
+            return
+        }
+
+        val hdrUiState = photoHdrUiState.value
+        val hdrConfiguration = _cameraConfiguration.value as? CameraConfiguration.Photo
+        val hdrCapability = vendorHdrCapability.value
+        if (hdrUiState.selected) {
+            if (!hdrUiState.enabled ||
+                inSingleCaptureMode.value ||
+                hdrConfiguration == null ||
+                hdrCapability == null ||
+                !PhotoHdrReadinessPolicy.isReady(
+                    hdrCapability,
+                    hdrConfiguration.camera.cameraId,
+                )
+            ) {
+                emitEvent(Event.HdrPhotoError("HDR_NOT_READY"))
+                return
+            }
+            cameraState.value = CameraState.TAKING_PHOTO
+            hdrCaptureActive = true
+            val requestId = hdrRequestCounter.getAndIncrement()
+            activeHdrRequestId = requestId
+            emitEvent(Event.PhotoCaptureStatus.CaptureStarted)
+            cameraSoundsUtils.playShutterClick()
+            val request = HdrCaptureRequest(
+                requestId = requestId,
+                configuration = hdrConfiguration,
+                capability = hdrCapability,
+                screenRotation = screenRotation.value,
+                timestamp = System.currentTimeMillis(),
+                location = location.value.takeIf {
+                    saveLocation.value == true && !inSingleCaptureMode.value
+                },
+                jpegQuality = 95,
+            )
+            if (hdrPhotoCaptureHandler?.submit(request) != true) {
+                activeHdrRequestId = 0L
+                hdrCaptureActive = false
+                cameraState.value = CameraState.IDLE
+                emitEvent(Event.HdrPhotoError("HDR_HANDLER_UNAVAILABLE"))
+            }
             return
         }
 
@@ -1853,41 +1897,6 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
         val imageOutputFormat = cameraController.imageOutputFormat
 
         val photoConfiguration = _cameraConfiguration.value as? CameraConfiguration.Photo
-        val hdrUiState = photoHdrUiState.value
-        if (hdrUiState.selected) {
-            val capability = vendorHdrCapability.value
-            if (!hdrUiState.enabled ||
-                photoConfiguration == null ||
-                capability == null ||
-                !PhotoHdrReadinessPolicy.isReady(
-                    capability,
-                    photoConfiguration.camera.cameraId,
-                )
-            ) {
-                cameraState.value = CameraState.IDLE
-                emitEvent(Event.HdrPhotoError("HDR_NOT_READY"))
-                return
-            }
-            val requestId = hdrRequestCounter.getAndIncrement()
-            activeHdrRequestId = requestId
-            emitEvent(Event.PhotoCaptureStatus.CaptureStarted)
-            cameraSoundsUtils.playShutterClick()
-            val request = HdrCaptureRequest(
-                requestId = requestId,
-                configuration = photoConfiguration,
-                capability = capability,
-                screenRotation = screenRotation.value,
-                timestamp = System.currentTimeMillis(),
-                location = location.value,
-                jpegQuality = 95,
-            )
-            if (hdrPhotoCaptureHandler?.submit(request) != true) {
-                activeHdrRequestId = 0L
-                cameraState.value = CameraState.IDLE
-                emitEvent(Event.HdrPhotoError("HDR_HANDLER_UNAVAILABLE"))
-            }
-            return
-        }
         val controls = _manualControls.value
         val requestState = _captureRequestState.value
         val plan = if (
@@ -3365,6 +3374,7 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
     internal fun onHdrCaptureCancelled(requestId: Long) {
         if (activeHdrRequestId == requestId) {
             activeHdrRequestId = 0L
+            hdrCaptureActive = false
             if (cameraState.value == CameraState.TAKING_PHOTO) {
                 cameraState.value = CameraState.IDLE
             }
@@ -3374,10 +3384,17 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
     internal fun onHdrCaptureFailed(requestId: Long, reason: String) {
         if (activeHdrRequestId == requestId) {
             activeHdrRequestId = 0L
+            hdrCaptureActive = false
             if (cameraState.value == CameraState.TAKING_PHOTO) {
                 cameraState.value = CameraState.IDLE
             }
             emitEvent(Event.HdrPhotoError(reason))
+        }
+    }
+
+    internal fun onHdrCameraReleaseUnconfirmed(requestId: Long) {
+        if (activeHdrRequestId == requestId) {
+            emitEvent(Event.HdrPhotoError("HDR_CAMERA_RELEASE_UNCONFIRMED"))
         }
     }
 
@@ -3435,6 +3452,7 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
         ) { result ->
             if (activeHdrRequestId == request.requestId) {
                 activeHdrRequestId = 0L
+                hdrCaptureActive = false
                 if (cameraState.value == CameraState.TAKING_PHOTO) {
                     cameraState.value = CameraState.IDLE
                 }

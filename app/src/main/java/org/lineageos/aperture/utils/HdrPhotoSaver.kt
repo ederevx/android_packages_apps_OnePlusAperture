@@ -12,7 +12,6 @@ import android.graphics.Rect
 import android.graphics.YuvImage
 import android.net.Uri
 import android.os.Build
-import android.os.Environment
 import android.provider.MediaStore
 import androidx.exifinterface.media.ExifInterface
 import java.io.File
@@ -42,16 +41,75 @@ internal data class HdrSaveMetadata(
 internal class HdrPhotoSaver(
     private val context: Context,
 ) {
-    fun save(output: HdrPlanarOutput, metadata: HdrSaveMetadata): Uri {
+    inner class PendingHdrPhoto internal constructor(
+        private val temp: File,
+        private val metadata: HdrSaveMetadata,
+    ) : AutoCloseable {
+        private var insertedUri: Uri? = null
+        private var published = false
+        private var discarded = false
+
+        /** Writes the JPEG while the MediaStore row remains pending. */
+        fun publish(): Uri {
+            check(!discarded && !published) { "HDR photo already finished" }
+            val resolver = context.contentResolver
+            val values = StorageUtils.getPhotoContentValues(
+                mimeType = "image/jpeg",
+                timestamp = metadata.timestamp,
+            )
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                values.put(MediaStore.Images.Media.IS_PENDING, 1)
+            }
+            val uri = resolver.insert(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                values,
+            ) ?: error("MediaStore insert failed")
+            insertedUri = uri
+            try {
+                resolver.openOutputStream(uri)?.use { out ->
+                    temp.inputStream().use { input -> input.copyTo(out) }
+                } ?: error("MediaStore output stream unavailable")
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val done = ContentValues().apply {
+                        put(MediaStore.Images.Media.IS_PENDING, 0)
+                    }
+                    val updated = resolver.update(uri, done, null, null)
+                    check(updated == 1) { "HDR MediaStore publication failed" }
+                }
+                published = true
+                temp.delete()
+                return uri
+            } catch (error: Throwable) {
+                runCatching { resolver.delete(uri, null, null) }
+                insertedUri = null
+                throw error
+            }
+        }
+
+        fun discard() {
+            if (published || discarded) return
+            discarded = true
+            runCatching { temp.delete() }
+            insertedUri?.let { uri ->
+                runCatching { context.contentResolver.delete(uri, null, null) }
+            }
+            insertedUri = null
+        }
+
+        override fun close() = discard()
+    }
+
+    fun prepare(output: HdrPlanarOutput, metadata: HdrSaveMetadata): PendingHdrPhoto {
         require(output.width > 0 && output.height > 0)
         val yBytes = output.width * output.height
         val uvBytes = yBytes / 4
-        require(output.y.size == yBytes &&
-            output.u.size == uvBytes &&
-            output.v.size == uvBytes)
+        require(
+            output.y.size == yBytes &&
+                output.u.size == uvBytes &&
+                output.v.size == uvBytes
+        )
         val nv21 = ByteArray(yBytes + uvBytes * 2)
         System.arraycopy(output.y, 0, nv21, 0, yBytes)
-        // NV21 stores V then U after the luma plane.
         var uIndex = 0
         var vIndex = 0
         var dst = yBytes
@@ -112,36 +170,10 @@ internal class HdrPhotoSaver(
                 exif.setLatLong(location.latitude, location.longitude)
             }
             exif.saveAttributes()
-
-            val resolver = context.contentResolver
-            val values = StorageUtils.getPhotoContentValues(
-                mimeType = "image/jpeg",
-                timestamp = metadata.timestamp,
-            )
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                values.put(MediaStore.Images.Media.IS_PENDING, 1)
-            }
-            val uri = resolver.insert(
-                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-                values,
-            ) ?: error("MediaStore insert failed")
-            try {
-                resolver.openOutputStream(uri)?.use { out ->
-                    temp.inputStream().use { input -> input.copyTo(out) }
-                } ?: error("MediaStore output stream unavailable")
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    val done = ContentValues().apply {
-                        put(MediaStore.Images.Media.IS_PENDING, 0)
-                    }
-                    resolver.update(uri, done, null, null)
-                }
-                return uri
-            } catch (error: Throwable) {
-                runCatching { resolver.delete(uri, null, null) }
-                throw error
-            }
-        } finally {
+            return PendingHdrPhoto(temp, metadata)
+        } catch (error: Throwable) {
             temp.delete()
+            throw error
         }
     }
 
@@ -155,12 +187,9 @@ internal class HdrPhotoSaver(
         }
         if (!mirror) return base
         return when (base) {
-            ExifInterface.ORIENTATION_NORMAL,
-            -> ExifInterface.ORIENTATION_FLIP_HORIZONTAL
-            ExifInterface.ORIENTATION_ROTATE_90,
-            -> ExifInterface.ORIENTATION_TRANSPOSE
-            ExifInterface.ORIENTATION_ROTATE_180,
-            -> ExifInterface.ORIENTATION_FLIP_VERTICAL
+            ExifInterface.ORIENTATION_NORMAL -> ExifInterface.ORIENTATION_FLIP_HORIZONTAL
+            ExifInterface.ORIENTATION_ROTATE_90 -> ExifInterface.ORIENTATION_TRANSPOSE
+            ExifInterface.ORIENTATION_ROTATE_180 -> ExifInterface.ORIENTATION_FLIP_VERTICAL
             else -> ExifInterface.ORIENTATION_TRANSVERSE
         }
     }

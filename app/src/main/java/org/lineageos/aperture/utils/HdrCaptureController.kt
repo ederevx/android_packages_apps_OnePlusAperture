@@ -30,7 +30,7 @@ internal interface HdrBracketCaptureBackend {
         onProgress: (Int) -> Unit,
     ): HdrCapturePolicy.CapturedBracket
 
-    suspend fun close()
+    suspend fun closeAndAwaitRelease(): Boolean
 }
 
 /**
@@ -109,16 +109,17 @@ internal class HdrCaptureController(
                 }
             } finally {
                 withContext(NonCancellable) {
-                    val closeFailure = created?.let { backend ->
-                        runCatching { backend.close() }.exceptionOrNull()
-                    }
-                    if (closeFailure != null && failure == null) {
-                        failure = closeFailure
+                    val released = created?.let { backend ->
+                        runCatching { backend.closeAndAwaitRelease() }.getOrDefault(false)
+                    } ?: true
+                    if (!released) {
+                        captured = null
+                        failure = IllegalStateException("HDR_CAMERA_RELEASE_UNCONFIRMED")
                         notifyError = true
                         _uiState.update { state ->
                             HdrCaptureStateMachine.reduce(
                                 state,
-                                HdrCaptureEvent.Fail("HDR camera release failed"),
+                                HdrCaptureEvent.Fail("HDR_CAMERA_RELEASE_UNCONFIRMED"),
                             )
                         }
                     }
@@ -169,8 +170,21 @@ internal class HdrCaptureController(
     suspend fun close() {
         cancel()
         withContext(NonCancellable) {
-            runCatching { backend?.close() }
+            val created = backend
+            val released = created?.let { backend ->
+                runCatching { backend.closeAndAwaitRelease() }.getOrDefault(false)
+            } ?: true
+            if (!released) {
+                _uiState.update { state ->
+                    HdrCaptureStateMachine.reduce(
+                        state,
+                        HdrCaptureEvent.Fail("HDR_CAMERA_RELEASE_UNCONFIRMED"),
+                    )
+                }
+                return@withContext
+            }
             backend = null
+            job?.join()
             job = null
             _uiState.update {
                 HdrCaptureStateMachine.reduce(it, HdrCaptureEvent.Release)

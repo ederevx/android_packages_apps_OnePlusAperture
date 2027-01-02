@@ -1021,6 +1021,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
             viewModel.interruptSlowMotion()
         }
         manualPhotoJob?.cancel()
+        hdrPhotoJob?.cancel()
         viewModel.onHdrPhotoBackground()
         slowMotionBackCallback.isEnabled = false
         optionsToolbarBackCallback.isEnabled = false
@@ -1086,7 +1087,8 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                 .collect { (capture, processing) ->
                     val processingActive = processing.phase == HdrProcessingPhase.PACKING ||
                         processing.phase == HdrProcessingPhase.PROCESSING ||
-                        processing.phase == HdrProcessingPhase.SAVING
+                        processing.phase == HdrProcessingPhase.SAVING ||
+                        processing.phase == HdrProcessingPhase.DRAINING
                     val active = capture.active || processingActive
                     hdrProgressOverlay.isVisible = active
                     if (!active) {
@@ -2693,9 +2695,10 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         val cameraManager = getSystemService(CameraManager::class.java)
         var detached = false
         var previewRestored = false
+        var releaseUnconfirmed = false
 
         fun restorePreview() {
-            if (detached && !previewRestored) {
+            if (detached && !previewRestored && !releaseUnconfirmed) {
                 restoreOrdinaryPhotoPreview()
                 bindingRestart.value++
                 previewRestored = true
@@ -2769,11 +2772,16 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
         } catch (e: CancellationException) {
             viewModel.onHdrCaptureCancelled(request.requestId)
         } catch (e: Throwable) {
-            Log.w(LOG_TAG, "HDR photo capture failed", e)
-            viewModel.onHdrCaptureFailed(
-                request.requestId,
-                e.message ?: "HDR_CAPTURE_FAILED",
-            )
+            if (e.message == "HDR_CAMERA_RELEASE_UNCONFIRMED") {
+                releaseUnconfirmed = true
+                viewModel.onHdrCameraReleaseUnconfirmed(request.requestId)
+            } else {
+                Log.w(LOG_TAG, "HDR photo capture failed", e)
+                viewModel.onHdrCaptureFailed(
+                    request.requestId,
+                    e.message ?: "HDR_CAPTURE_FAILED",
+                )
+            }
         } finally {
             restorePreview()
         }

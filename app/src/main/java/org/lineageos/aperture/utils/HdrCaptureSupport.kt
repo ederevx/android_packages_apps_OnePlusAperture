@@ -22,6 +22,7 @@ import android.view.Surface
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import org.lineageos.aperture.models.Camera
 import org.lineageos.aperture.models.CameraConfiguration
 import org.lineageos.aperture.models.CameraFacing
@@ -53,9 +54,13 @@ internal object HdrCaptureSupport {
         val handler = Handler(thread.looper)
         var device: CameraDevice? = null
         var session: CameraCaptureSession? = null
+        var opening = false
+        val released = CompletableDeferred<Unit>()
         val reader = ImageReader.newInstance(64, 64, ImageFormat.YUV_420_888, 1)
         try {
-            device = openDevice(cameraManager, cameraId, handler)
+            opening = true
+            device = openDevice(cameraManager, cameraId, handler, released)
+            opening = false
             session = createSession(device, reader, handler)
             val request = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
                 addTarget(reader.surface)
@@ -93,16 +98,38 @@ internal object HdrCaptureSupport {
                 ?: error("HDR metering missing exposure")
             val sensitivity = total.get(CaptureResult.SENSOR_SENSITIVITY)
                 ?: error("HDR metering missing sensitivity")
+            val aeState = total.get(CaptureResult.CONTROL_AE_STATE)
+            if (aeState != null &&
+                aeState != CameraMetadata.CONTROL_AE_STATE_CONVERGED &&
+                aeState != CameraMetadata.CONTROL_AE_STATE_LOCKED
+            ) {
+                error("HDR metering AE did not converge")
+            }
             if (exposure <= 0L || sensitivity <= 0) {
                 error("HDR metering returned invalid exposure")
             }
             return MeteredExposure(exposure, sensitivity)
         } finally {
             runCatching { session?.close() }
-            runCatching { device?.close() }
+            val current = device
+            if (current != null) {
+                runCatching { current.close() }
+            }
+            val closed = if (!opening && current == null) {
+                released.complete(Unit)
+                true
+            } else {
+                withTimeoutOrNull(2_000L) {
+                    released.await()
+                    true
+                } ?: false
+            }
             runCatching { reader.close() }
             handler.removeCallbacksAndMessages(null)
             thread.quitSafely()
+            if (!closed) {
+                error("HDR_METERING_RELEASE_UNCONFIRMED")
+            }
         }
     }
 
@@ -173,6 +200,7 @@ internal object HdrCaptureSupport {
         cameraManager: CameraManager,
         cameraId: String,
         handler: Handler,
+        released: CompletableDeferred<Unit>,
     ): CameraDevice = suspendCancellableCoroutine { continuation ->
         val callback = object : CameraDevice.StateCallback() {
             override fun onOpened(camera: CameraDevice) {
@@ -190,20 +218,27 @@ internal object HdrCaptureSupport {
                         IllegalStateException("HDR metering camera disconnected"),
                     )
                 }
+                released.complete(Unit)
             }
 
             override fun onError(camera: CameraDevice, error: Int) {
                 camera.close()
+                released.complete(Unit)
                 if (continuation.isActive) {
                     continuation.resumeWithException(
                         IllegalStateException("HDR metering camera error $error"),
                     )
                 }
             }
+
+            override fun onClosed(camera: CameraDevice) {
+                released.complete(Unit)
+            }
         }
         try {
             cameraManager.openCamera(cameraId, callback, handler)
         } catch (error: Exception) {
+            released.complete(Unit)
             if (continuation.isActive) {
                 continuation.resumeWithException(error)
             }

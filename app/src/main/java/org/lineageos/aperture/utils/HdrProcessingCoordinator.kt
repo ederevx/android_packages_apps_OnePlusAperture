@@ -11,13 +11,15 @@ import android.os.SharedMemory
 import java.nio.ByteBuffer
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import org.lineageos.opcamera.client.HdrProcessingRequestBuilder
 import org.lineageos.opcamera.client.ProcessingSessionClient
-import org.lineageos.opcamera.processing.ProcessingMetadata
+import org.lineageos.opcamera.processing.ProcessingRequest
 import org.lineageos.opcamera.processing.ProcessingStatus
 
 internal enum class HdrProcessingPhase {
@@ -25,6 +27,7 @@ internal enum class HdrProcessingPhase {
     PACKING,
     PROCESSING,
     SAVING,
+    DRAINING,
     COMPLETE,
     CANCELLED,
     FAILED,
@@ -42,10 +45,41 @@ internal sealed interface HdrProcessingResult {
     data object Cancelled : HdrProcessingResult
 }
 
-internal class HdrProcessingCoordinator(
-    private val context: Context,
+/**
+ * Application-scoped owner for submitted vendor HDR work and quarantined
+ * shared memory. Submission is single-flight and a failed release blocks
+ * further vendor submissions for the lifetime of the process.
+ */
+internal class HdrProcessingCoordinator private constructor(
+    context: Context,
     private val scope: CoroutineScope,
 ) {
+    companion object {
+        private const val PROCESS_TIMEOUT_MS = 30_000L
+        private const val RELEASE_TIMEOUT_MS = 10_000L
+        private const val RELEASE_POLL_MS = 1_000L
+
+        @Volatile
+        private var instance: HdrProcessingCoordinator? = null
+
+        fun getInstance(context: Context): HdrProcessingCoordinator =
+            instance ?: synchronized(this) {
+                instance ?: HdrProcessingCoordinator(
+                    context.applicationContext ?: context,
+                    CoroutineScope(SupervisorJob() + Dispatchers.IO),
+                ).also { instance = it }
+            }
+    }
+
+    private data class PendingRelease(
+        val requestId: Long,
+        val client: ProcessingSessionClient,
+        val request: ProcessingRequest,
+        val input: SharedMemory,
+        val output: SharedMemory,
+    )
+
+    private val context = context.applicationContext ?: context
     private val lock = Any()
     private val _state = MutableStateFlow(HdrProcessingUiState())
     val state: StateFlow<HdrProcessingUiState> = _state.asStateFlow()
@@ -55,7 +89,7 @@ internal class HdrProcessingCoordinator(
     private var activeRequestId = 0L
     private var cancelled = false
     private var client: ProcessingSessionClient? = null
-    private val draining = ArrayList<SharedMemory>()
+    private val quarantine = ArrayList<PendingRelease>()
 
     fun submit(
         requestId: Long,
@@ -71,7 +105,7 @@ internal class HdrProcessingCoordinator(
             activeRequestId = requestId
             cancelled = false
         }
-        scope.launch(Dispatchers.IO) {
+        scope.launch {
             runJob(requestId, cameraId, digestSha256, frames, saveMetadata, onComplete)
         }
         return true
@@ -122,37 +156,65 @@ internal class HdrProcessingCoordinator(
             if (!packFrames(input, frames)) {
                 return fail(requestId, "PACK_FAILED", onComplete)
             }
+            if (isCancelled(requestId)) {
+                return finishCancelled(requestId, onComplete)
+            }
+            val createdClient = ProcessingSessionClient(context)
+            sessionClient = createdClient
             synchronized(lock) {
                 if (cancelled) {
+                    runCatching { createdClient.close() }
                     return finishCancelled(requestId, onComplete)
                 }
-                sessionClient = ProcessingSessionClient(context)
-                client = sessionClient
+                client = createdClient
             }
             _state.value = HdrProcessingUiState(
                 phase = HdrProcessingPhase.PROCESSING,
                 requestId = requestId,
             )
-            val outcome = sessionClient!!.process(
-                request,
-                input,
-                output,
-                PROCESS_TIMEOUT_MS,
-            )
-            val released = sessionClient!!.awaitReleased(RELEASE_TIMEOUT_MS)
-            if (!released) {
-                retainMemories = true
+            var outcome: ProcessingSessionClient.Outcome? = null
+            var releaseConfirmed = false
+            try {
+                outcome = createdClient.process(
+                    request,
+                    input,
+                    output,
+                    PROCESS_TIMEOUT_MS,
+                )
+            } finally {
+                runCatching { createdClient.close() }
+                releaseConfirmed = runCatching {
+                    createdClient.awaitReleased(RELEASE_TIMEOUT_MS)
+                }.getOrDefault(false)
                 synchronized(lock) {
-                    draining.add(input)
-                    draining.add(output)
-                    blocked = true
-                    client = null
+                    if (client === createdClient) {
+                        client = null
+                    }
                 }
-                runCatching { sessionClient.close() }
+                if (!releaseConfirmed) {
+                    retainMemories = true
+                    val pending = PendingRelease(
+                        requestId,
+                        createdClient,
+                        request,
+                        input,
+                        output,
+                    )
+                    synchronized(lock) {
+                        quarantine.add(pending)
+                        blocked = true
+                    }
+                    monitorRelease(pending)
+                    _state.value = HdrProcessingUiState(
+                        phase = HdrProcessingPhase.DRAINING,
+                        requestId = requestId,
+                        errorMessage = "RELEASE_UNCONFIRMED",
+                    )
+                }
+            }
+            if (!releaseConfirmed) {
                 return fail(requestId, "RELEASE_UNCONFIRMED", onComplete)
             }
-            runCatching { sessionClient.close() }
-            synchronized(lock) { client = null }
             if (isCancelled(requestId)) {
                 return finishCancelled(requestId, onComplete)
             }
@@ -170,19 +232,33 @@ internal class HdrProcessingCoordinator(
                 phase = HdrProcessingPhase.SAVING,
                 requestId = requestId,
             )
-            val planar = readOutput(output) ?: return fail(requestId, "OUTPUT_INVALID", onComplete)
+            val planar = readOutput(output)
+                ?: return fail(requestId, "OUTPUT_INVALID", onComplete)
             input.close()
             input = null
             output.close()
             output = null
-            val uri = try {
-                HdrPhotoSaver(context).save(planar, saveMetadata)
+            val pendingPhoto = try {
+                HdrPhotoSaver(context).prepare(planar, saveMetadata)
             } catch (error: Throwable) {
                 return fail(requestId, "SAVE_FAILED", onComplete)
             }
-            if (isCancelled(requestId)) {
-                runCatching { context.contentResolver.delete(uri, null, null) }
+            val publish = synchronized(lock) {
+                if (cancelled && activeRequestId == requestId) {
+                    false
+                } else {
+                    true
+                }
+            }
+            if (!publish) {
+                pendingPhoto.discard()
                 return finishCancelled(requestId, onComplete)
+            }
+            val uri = try {
+                pendingPhoto.publish()
+            } catch (error: Throwable) {
+                pendingPhoto.discard()
+                return fail(requestId, "SAVE_FAILED", onComplete)
             }
             _state.value = HdrProcessingUiState(
                 phase = HdrProcessingPhase.COMPLETE,
@@ -206,6 +282,23 @@ internal class HdrProcessingCoordinator(
                     client = null
                     busy = false
                 }
+            }
+        }
+    }
+
+    private fun monitorRelease(pending: PendingRelease) {
+        scope.launch {
+            while (true) {
+                val released = runCatching {
+                    pending.client.awaitReleased(RELEASE_POLL_MS)
+                }.getOrDefault(false)
+                if (released) {
+                    runCatching { pending.input.close() }
+                    runCatching { pending.output.close() }
+                    synchronized(lock) { quarantine.remove(pending) }
+                    return@launch
+                }
+                delay(RELEASE_POLL_MS)
             }
         }
     }
@@ -244,7 +337,14 @@ internal class HdrProcessingCoordinator(
             region.get(u)
             region.get(v)
             val poison = 0xa5.toByte()
-            if (y.all { it == poison } && u.all { it == poison } && v.all { it == poison }) {
+            val poisonCount = y.count { it == poison } +
+                u.count { it == poison } +
+                v.count { it == poison }
+            val allZero = y.all { it == 0.toByte() } &&
+                u.all { it == 0.toByte() } &&
+                v.all { it == 0.toByte() }
+            val total = y.size + u.size + v.size
+            if (allZero || poisonCount > total / 4) {
                 null
             } else {
                 HdrPlanarOutput(
@@ -270,11 +370,13 @@ internal class HdrProcessingCoordinator(
         reason: String,
         onComplete: (HdrProcessingResult) -> Unit,
     ): Unit {
-        _state.value = HdrProcessingUiState(
-            phase = HdrProcessingPhase.FAILED,
-            requestId = requestId,
-            errorMessage = reason,
-        )
+        if (reason != "RELEASE_UNCONFIRMED") {
+            _state.value = HdrProcessingUiState(
+                phase = HdrProcessingPhase.FAILED,
+                requestId = requestId,
+                errorMessage = reason,
+            )
+        }
         onComplete(HdrProcessingResult.Failed(reason))
     }
 
@@ -287,10 +389,5 @@ internal class HdrProcessingCoordinator(
             requestId = requestId,
         )
         onComplete(HdrProcessingResult.Cancelled)
-    }
-
-    private companion object {
-        const val PROCESS_TIMEOUT_MS = 30_000L
-        const val RELEASE_TIMEOUT_MS = 10_000L
     }
 }

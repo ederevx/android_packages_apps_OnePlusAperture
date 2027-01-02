@@ -55,6 +55,7 @@ class HdrCaptureControllerTest {
     private class FakeBackend(
         private val gate: CompletableDeferred<Unit>? = null,
         private val fail: Throwable? = null,
+        private val releaseResult: Boolean = true,
     ) : HdrBracketCaptureBackend {
         var started = false
         var closed = false
@@ -74,8 +75,9 @@ class HdrCaptureControllerTest {
             return HdrCapturePolicy.CapturedBracket(plan, emptyList())
         }
 
-        override suspend fun close() {
+        override suspend fun closeAndAwaitRelease(): Boolean {
             closed = true
+            return releaseResult
         }
     }
 
@@ -162,6 +164,25 @@ class HdrCaptureControllerTest {
         assertEquals("backend failed", controller2.uiState.value.errorMessage)
         assertNotNull(failure)
         assertTrue(failing.closed)
+    }
+
+    @Test
+    fun unconfirmedReleaseNeverDeliversBracket() = runBlocking {
+        val backend = FakeBackend(releaseResult = false)
+        var captured: HdrCapturePolicy.CapturedBracket? = null
+        var error: Throwable? = null
+        val controller = HdrCaptureController(this) { backend }
+        assertTrue(controller.start(13L, testPlan(), { captured = it }, { error = it }))
+        while (controller.uiState.value.phase != HdrCapturePhase.FAILED) {
+            yield()
+        }
+        assertNull(captured)
+        assertNotNull(error)
+        assertEquals(
+            "HDR_CAMERA_RELEASE_UNCONFIRMED",
+            controller.uiState.value.errorMessage,
+        )
+        assertTrue(backend.closed)
     }
 
     @Test

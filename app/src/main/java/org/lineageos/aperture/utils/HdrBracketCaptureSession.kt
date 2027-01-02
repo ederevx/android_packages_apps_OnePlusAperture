@@ -24,9 +24,8 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import org.lineageos.aperture.models.HdrCapturePolicy
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -53,7 +52,9 @@ internal class HdrBracketCaptureSession(
     private val thread = HandlerThread("HdrBracketCapture").apply { start() }
     private val handler = Handler(thread.looper)
     private val closed = AtomicBoolean(false)
-    private val deviceClosed = CountDownLatch(1)
+    private val deviceReleased = CompletableDeferred<Unit>()
+    private var opening = false
+    private var deviceOpened = false
     private var device: CameraDevice? = null
     private var session: CameraCaptureSession? = null
     private val readers = arrayOfNulls<ImageReader>(plan.frameCount)
@@ -76,7 +77,10 @@ internal class HdrBracketCaptureSession(
         val completion = CompletableDeferred<HdrCapturePolicy.CapturedBracket>()
         deferred = completion
         try {
+            opening = true
             val camera = openCamera()
+            opening = false
+            deviceOpened = true
             device = camera
             createReaders()
             val captureSession = createSession(camera)
@@ -140,6 +144,9 @@ internal class HdrBracketCaptureSession(
         suspendCancellableCoroutine { continuation ->
             val callback = object : CameraDevice.StateCallback() {
                 override fun onOpened(camera: CameraDevice) {
+                    opening = false
+                    deviceOpened = true
+                    device = camera
                     if (!continuation.isActive) {
                         camera.close()
                         return
@@ -148,6 +155,7 @@ internal class HdrBracketCaptureSession(
                 }
 
                 override fun onDisconnected(camera: CameraDevice) {
+                    opening = false
                     camera.close()
                     if (continuation.isActive) {
                         continuation.resumeWithException(
@@ -158,7 +166,9 @@ internal class HdrBracketCaptureSession(
                 }
 
                 override fun onError(camera: CameraDevice, error: Int) {
+                    opening = false
                     camera.close()
+                    deviceReleased.complete(Unit)
                     val exception = IllegalStateException(
                         "Unable to open HDR camera: $error",
                     )
@@ -169,7 +179,7 @@ internal class HdrBracketCaptureSession(
                 }
 
                 override fun onClosed(camera: CameraDevice) {
-                    deviceClosed.countDown()
+                    deviceReleased.complete(Unit)
                 }
             }
             try {
@@ -429,30 +439,38 @@ internal class HdrBracketCaptureSession(
         )
     }
 
-    override suspend fun close() {
-        if (!closed.compareAndSet(false, true)) return
-        withContext(NonCancellable) {
+    override suspend fun closeAndAwaitRelease(): Boolean {
+        if (!closed.compareAndSet(false, true)) {
+            return deviceReleased.isCompleted
+        }
+        return withContext(NonCancellable) {
             runCatching { session?.close() }
             val currentDevice = device
             if (currentDevice != null) {
                 runCatching { currentDevice.close() }
-                try {
-                    deviceClosed.await(2, TimeUnit.SECONDS)
-                } catch (_: InterruptedException) {
-                    Thread.currentThread().interrupt()
-                }
             }
-            for (reader in readers) {
-                runCatching { reader?.close() }
+            val released = if (!opening && !deviceOpened && currentDevice == null) {
+                true
+            } else {
+                withTimeoutOrNull(2_000L) {
+                    deviceReleased.await()
+                    true
+                } ?: false
             }
-            session = null
-            device = null
-            handler.removeCallbacksAndMessages(null)
-            thread.quitSafely()
             val completion = deferred
             if (completion != null && !completion.isCompleted) {
                 completion.cancel()
             }
+            if (released) {
+                for (reader in readers) {
+                    runCatching { reader?.close() }
+                }
+                session = null
+                device = null
+                handler.removeCallbacksAndMessages(null)
+                thread.quitSafely()
+            }
+            released
         }
     }
 
