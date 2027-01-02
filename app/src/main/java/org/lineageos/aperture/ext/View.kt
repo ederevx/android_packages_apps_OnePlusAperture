@@ -60,10 +60,13 @@ internal fun View.slideDown() {
     })
 }
 
-internal fun View.smoothRotate(rotation: Float) {
+internal fun View.smoothRotate(rotation: Float, onEnd: (() -> Unit)? = null) {
     with(animate()) {
         cancel()
         rotationBy(Rotation.getDifference(this@smoothRotate.rotation, rotation))
             .interpolator = AccelerateDecelerateInterpolator()
+        if (onEnd != null) {
+            withEndAction(onEnd)
+        }
     }
 }
