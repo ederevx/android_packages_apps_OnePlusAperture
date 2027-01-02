@@ -9,6 +9,7 @@ package {
 
 android_app {
     name: "Aperture",
+    stem: "OnePlusAperture",
 
     srcs: ["src/main/java/**/*.kt"],
     resource_dirs: ["src/main/res"],
@@ -18,8 +19,6 @@ android_app {
     product_specific: true,
 
     overrides: ["Camera2"],
-
-    use_embedded_native_libs: true,
 
     required: [
         "ApertureFrameworksBaseOverlay",
@@ -59,6 +58,10 @@ android_app {
         "Aperture_io.github.zxing-cpp_android",
         "kotlin-stdlib",
         "kotlinx_coroutines_guava",
+        "opcamera-processing",
+        "opcamera-processing-aidl",
+        "opcamera-processor-aidl",
+        "opcamera-processor-client",
     ],
 
     optional_uses_libs: [
