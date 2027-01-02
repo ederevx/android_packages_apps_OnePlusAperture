@@ -85,4 +85,17 @@
     <!-- Whether we should use high resolution output size or not.
          See: StreamConfigurationMap.getHighResolutionOutputSizes() for more info. -->
     <bool name="config_enableHighResolution">true</bool>
+
+    <!-- Camera IDs whose vendor HAL implements
+         org.codeaurora.qcamera3.video_hdr_mode.vhdr_mode with the in-sensor HDR
+         path and whose device sets persist.vendor.camera.sensor.hdr=1.
+         Output remains 8-bit SDR tone-mapped by the vendor HAL, not HDR10/HLG;
+         list only verified camera IDs. Empty by default.
+         Known limitation: on OnePlus 5T (a7790fba, msm8998) the vendor pproc
+         (libmmcamera2_pproc_modules.so) has no bayer_proc_svhdr registration,
+         so vhdr_mode=1 produces an unprocessed white stream; do not enable
+         this list on that device. -->
+    <string-array name="config_vendorVideoHdrCameraIds">
+        <!-- No camera is opted in by default. -->
+    </string-array>
 </resources>
