@@ -58,6 +58,9 @@ android_app {
         "Aperture_io.github.zxing-cpp_android",
         "kotlin-stdlib",
         "kotlinx_coroutines_guava",
+        "opcamera-processing",
+        "opcamera-processing-aidl",
+        "opcamera-processor-aidl",
     ],
 
     optional_uses_libs: [

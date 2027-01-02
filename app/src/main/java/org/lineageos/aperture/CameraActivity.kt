@@ -199,8 +199,6 @@ import org.lineageos.aperture.utils.ShortcutsUtils
 import org.lineageos.aperture.utils.SlowMotionSession
 import org.lineageos.aperture.utils.StorageUtils
 import org.lineageos.aperture.utils.TimeUtils
-import org.lineageos.aperture.utils.exposureOptions
-import org.lineageos.aperture.utils.whiteBalanceLockOptions
 import org.lineageos.aperture.viewmodels.CameraViewModel
 import java.io.ByteArrayInputStream
 import java.io.FileNotFoundException
