@@ -28,3 +28,12 @@
 
 # Suppress warnings for the dynamically loaded camera extensions library
 -dontwarn androidx.camera.extensions.impl.advanced.**
+
+# HdrCapabilityClient is also provided by the vendor extensions jar; keep its
+# public API signatures identical across R8 and the vendor framework jar.
+-keep class org.lineageos.opcamera.client.** { public *; }
+
+# opcamera-processing is also defined by the vendor extensions jar, which the
+# parent classloader resolves first; keep class names, constructors, accessors
+# and member descriptors identical across independently optimized copies.
+-keep class org.lineageos.opcamera.processing.** { *; }
