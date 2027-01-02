@@ -55,6 +55,7 @@ internal class HdrCaptureController(
         plan: HdrCapturePolicy.Plan,
         onComplete: (HdrCapturePolicy.CapturedBracket) -> Unit,
         onError: (Throwable) -> Unit,
+        onCancelled: () -> Unit = {},
     ): Boolean {
         if (_uiState.value.active) return false
         activeRequestId = requestId
@@ -65,52 +66,77 @@ internal class HdrCaptureController(
             HdrCaptureEvent.Start(requestId),
         )
         job = scope.launch {
-            val created = backendFactory(plan)
-            backend = created
+            var created: HdrBracketCaptureBackend? = null
+            var captured: HdrCapturePolicy.CapturedBracket? = null
+            var failure: Throwable? = null
+            var notifyError = false
             try {
+                created = backendFactory(plan)
+                backend = created
                 _uiState.update {
                     HdrCaptureStateMachine.reduce(it, HdrCaptureEvent.Prepared)
                 }
-                val result = withTimeout(plan.timeoutMs) {
-                    created.capture(plan) { captured ->
+                captured = withTimeout(plan.timeoutMs) {
+                    created.capture(plan) { count ->
                         _uiState.update { state ->
                             HdrCaptureStateMachine.reduce(
                                 state,
-                                HdrCaptureEvent.FrameCaptured(captured),
+                                HdrCaptureEvent.FrameCaptured(count),
                             )
                         }
                     }
                 }
                 ensureActive()
-                _uiState.update {
-                    HdrCaptureStateMachine.reduce(it, HdrCaptureEvent.Complete)
-                }
-                onComplete(result)
             } catch (e: TimeoutCancellationException) {
+                failure = e
+                notifyError = true
                 _uiState.update {
                     HdrCaptureStateMachine.reduce(it, HdrCaptureEvent.Timeout)
                 }
-                onError(e)
             } catch (e: CancellationException) {
+                failure = e
                 _uiState.update { state ->
                     HdrCaptureStateMachine.reduce(state, cancellationEvent)
                 }
             } catch (e: Throwable) {
+                failure = e
+                notifyError = true
                 _uiState.update { state ->
                     HdrCaptureStateMachine.reduce(
                         state,
                         HdrCaptureEvent.Fail(e.message ?: "HDR capture failed"),
                     )
                 }
-                onError(e)
             } finally {
                 withContext(NonCancellable) {
-                    runCatching { created.close() }
+                    val closeFailure = created?.let { backend ->
+                        runCatching { backend.close() }.exceptionOrNull()
+                    }
+                    if (closeFailure != null && failure == null) {
+                        failure = closeFailure
+                        notifyError = true
+                        _uiState.update { state ->
+                            HdrCaptureStateMachine.reduce(
+                                state,
+                                HdrCaptureEvent.Fail("HDR camera release failed"),
+                            )
+                        }
+                    }
+                    if (backend === created) backend = null
                 }
-                if (backend === created) backend = null
-                if (activeRequestId == requestId) {
-                    job = null
+            }
+            if (activeRequestId == requestId) {
+                job = null
+            }
+            if (failure == null && captured != null) {
+                _uiState.update {
+                    HdrCaptureStateMachine.reduce(it, HdrCaptureEvent.Complete)
                 }
+                onComplete(captured)
+            } else if (failure is CancellationException && !notifyError) {
+                onCancelled()
+            } else if (notifyError) {
+                failure?.let(onError)
             }
         }
         return true

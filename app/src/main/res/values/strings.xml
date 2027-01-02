@@ -236,6 +236,12 @@
     <string name="photo_hdr_off">HDR OFF</string>
     <string name="photo_hdr_on_description">Vendor HDR enabled. Tap to disable.</string>
     <string name="photo_hdr_off_description">Vendor HDR disabled. Tap to enable.</string>
+    <string name="hdr_progress_preparing">Preparing HDR</string>
+    <string name="hdr_progress_capturing">Capturing %1$d of %2$d</string>
+    <string name="hdr_progress_processing">Processing HDR</string>
+    <string name="hdr_progress_saving">Saving photo</string>
+    <string name="hdr_progress_cancelling">Cancelling</string>
+    <string name="hdr_cancel">Cancel</string>
     <string name="video_mirror_mode_title">Enable video mirroring</string>
 
     <!-- Advanced Preferences -->

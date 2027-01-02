@@ -12,6 +12,7 @@ import android.content.IntentFilter
 import android.graphics.ImageFormat
 import android.location.LocationManager
 import android.net.Uri
+import android.hardware.camera2.CameraManager
 import android.os.BatteryManager
 import android.os.Build
 import android.os.PowerManager
@@ -120,8 +121,19 @@ import org.lineageos.aperture.models.VendorVideoHdrPolicy
 import org.lineageos.aperture.models.VideoDynamicRange
 import org.lineageos.aperture.qr.QrImageAnalyzer
 import org.lineageos.aperture.repositories.CameraRepository
+import org.lineageos.aperture.utils.AndroidVendorHdrCapabilityRepository
 import org.lineageos.aperture.utils.CameraSoundsUtils
+import org.lineageos.aperture.utils.HdrBracketCaptureSession
+import org.lineageos.aperture.utils.HdrCaptureController
+import org.lineageos.aperture.utils.HdrCaptureHandler
+import org.lineageos.aperture.utils.HdrCaptureRequest
+import org.lineageos.aperture.utils.HdrProcessingCoordinator
+import org.lineageos.aperture.utils.HdrProcessingResult
+import org.lineageos.aperture.utils.HdrSaveMetadata
+import org.lineageos.aperture.utils.VendorHdrCapabilityRepository
 import org.lineageos.aperture.utils.ManualPhotoCaptureHandler
+import org.lineageos.opcamera.client.HdrProcessingRequestBuilder
+import org.lineageos.opcamera.processing.ProcessingMetadata
 import org.lineageos.aperture.utils.ManualPhotoRequest
 import org.lineageos.aperture.utils.SlowMotionSession
 import org.lineageos.aperture.utils.StorageUtils
@@ -129,6 +141,7 @@ import java.io.ByteArrayOutputStream
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.reflect.safeCast
 
 /**
@@ -186,6 +199,33 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
 
     /** Vendor HDR readiness reported by OpCameraProcessor; null means unavailable. */
     private val vendorHdrCapability = MutableStateFlow<VendorHdrCapability?>(null)
+
+    private val cameraManager =
+        applicationContext.getSystemService(CameraManager::class.java)
+
+    internal var hdrPhotoCaptureHandler: HdrCaptureHandler? = null
+
+    private val vendorHdrCapabilityRepository: VendorHdrCapabilityRepository =
+        AndroidVendorHdrCapabilityRepository(applicationContext)
+    private var hdrCapabilityGeneration = 0L
+    private var hdrCapabilityJob: Job? = null
+
+    private val hdrCaptureController = HdrCaptureController(viewModelScope) { plan ->
+        HdrBracketCaptureSession(
+            cameraManager,
+            plan.cameraId.toString(),
+            null,
+            plan,
+        )
+    }
+    internal val hdrCaptureUiState = hdrCaptureController.uiState
+
+    private val hdrProcessingCoordinator =
+        HdrProcessingCoordinator(applicationContext, viewModelScope)
+    internal val hdrProcessingUiState = hdrProcessingCoordinator.state
+
+    private var activeHdrRequestId = 0L
+    private val hdrRequestCounter = AtomicLong(1L)
 
     private val _slowMotionProfile = MutableStateFlow<SlowMotionProfile?>(null)
     val slowMotionProfile = _slowMotionProfile.asStateFlow()
@@ -1106,6 +1146,39 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
         vendorHdrCapability.value = capability
     }
 
+    private fun refreshVendorHdrCapability(configuration: CameraConfiguration) {
+        hdrCapabilityGeneration += 1
+        val generation = hdrCapabilityGeneration
+        hdrCapabilityJob?.cancel()
+        vendorHdrCapability.value = null
+        val photo = configuration as? CameraConfiguration.Photo ?: return
+        if (configuration.cameraMode != CameraMode.PHOTO ||
+            inSingleCaptureMode.value ||
+            photo.camera.cameraId !in setOf("0", "1")
+        ) {
+            return
+        }
+        val cameraId = photo.camera.cameraId
+        hdrCapabilityJob = viewModelScope.launch {
+            val capability = withContext(Dispatchers.IO) {
+                vendorHdrCapabilityRepository.query(cameraId)
+            }
+            if (generation != hdrCapabilityGeneration) return@launch
+            val current = _cameraConfiguration.value
+            if (current?.camera?.cameraId != cameraId ||
+                current.cameraMode != CameraMode.PHOTO ||
+                inSingleCaptureMode.value
+            ) {
+                return@launch
+            }
+            onVendorHdrCapabilityChanged(
+                capability.takeIf {
+                    PhotoHdrReadinessPolicy.isReady(it, cameraId)
+                }
+            )
+        }
+    }
+
     // Video
 
     data class VideoToolbarState(
@@ -1492,6 +1565,11 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
     init {
         viewModelScope.launch {
             launch {
+                cameraConfiguration.collectLatest { configuration ->
+                    refreshVendorHdrCapability(configuration)
+                }
+            }
+            launch {
                 combine(
                     flashMode,
                     cameraConfiguration,
@@ -1775,6 +1853,41 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
         val imageOutputFormat = cameraController.imageOutputFormat
 
         val photoConfiguration = _cameraConfiguration.value as? CameraConfiguration.Photo
+        val hdrUiState = photoHdrUiState.value
+        if (hdrUiState.selected) {
+            val capability = vendorHdrCapability.value
+            if (!hdrUiState.enabled ||
+                photoConfiguration == null ||
+                capability == null ||
+                !PhotoHdrReadinessPolicy.isReady(
+                    capability,
+                    photoConfiguration.camera.cameraId,
+                )
+            ) {
+                cameraState.value = CameraState.IDLE
+                emitEvent(Event.HdrPhotoError("HDR_NOT_READY"))
+                return
+            }
+            val requestId = hdrRequestCounter.getAndIncrement()
+            activeHdrRequestId = requestId
+            emitEvent(Event.PhotoCaptureStatus.CaptureStarted)
+            cameraSoundsUtils.playShutterClick()
+            val request = HdrCaptureRequest(
+                requestId = requestId,
+                configuration = photoConfiguration,
+                capability = capability,
+                screenRotation = screenRotation.value,
+                timestamp = System.currentTimeMillis(),
+                location = location.value,
+                jpegQuality = 95,
+            )
+            if (hdrPhotoCaptureHandler?.submit(request) != true) {
+                activeHdrRequestId = 0L
+                cameraState.value = CameraState.IDLE
+                emitEvent(Event.HdrPhotoError("HDR_HANDLER_UNAVAILABLE"))
+            }
+            return
+        }
         val controls = _manualControls.value
         val requestState = _captureRequestState.value
         val plan = if (
@@ -3220,6 +3333,124 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
         ) {
             cameraState.value = CameraState.IDLE
         }
+    }
+
+    internal fun startHdrCapture(
+        requestId: Long,
+        plan: org.lineageos.aperture.models.HdrCapturePolicy.Plan,
+        onComplete: (org.lineageos.aperture.models.HdrCapturePolicy.CapturedBracket) -> Unit,
+        onError: (Throwable) -> Unit,
+        onCancelled: () -> Unit,
+    ): Boolean = hdrCaptureController.start(
+        requestId,
+        plan,
+        onComplete,
+        onError,
+        onCancelled,
+    )
+
+    internal fun cancelHdrPhoto() {
+        hdrCaptureController.cancel()
+        hdrProcessingCoordinator.cancel(activeHdrRequestId)
+    }
+
+    internal fun onHdrPhotoBackground() {
+        hdrCaptureController.onBackground()
+    }
+
+    internal fun onHdrPhotoForeground() {
+        hdrCaptureController.onForeground()
+    }
+
+    internal fun onHdrCaptureCancelled(requestId: Long) {
+        if (activeHdrRequestId == requestId) {
+            activeHdrRequestId = 0L
+            if (cameraState.value == CameraState.TAKING_PHOTO) {
+                cameraState.value = CameraState.IDLE
+            }
+        }
+    }
+
+    internal fun onHdrCaptureFailed(requestId: Long, reason: String) {
+        if (activeHdrRequestId == requestId) {
+            activeHdrRequestId = 0L
+            if (cameraState.value == CameraState.TAKING_PHOTO) {
+                cameraState.value = CameraState.IDLE
+            }
+            emitEvent(Event.HdrPhotoError(reason))
+        }
+    }
+
+    internal fun submitHdrProcessing(
+        request: HdrCaptureRequest,
+        bracket: org.lineageos.aperture.models.HdrCapturePolicy.CapturedBracket,
+        orientationDegrees: Int,
+    ): Boolean {
+        val frames = bracket.frames.map { frame ->
+            val role = when (frame.exposure.role) {
+                org.lineageos.aperture.models.HdrCapturePolicy.Role.DARK ->
+                    ProcessingMetadata.ROLE_DARK
+                org.lineageos.aperture.models.HdrCapturePolicy.Role.REFERENCE ->
+                    ProcessingMetadata.ROLE_REFERENCE
+                org.lineageos.aperture.models.HdrCapturePolicy.Role.LIGHT ->
+                    ProcessingMetadata.ROLE_LIGHT
+            }
+            HdrProcessingRequestBuilder.FrameInput(
+                role = role,
+                y = frame.y,
+                u = frame.u,
+                v = frame.v,
+                exposureTimeNs = if (frame.resultExposureTimeNs > 0L) {
+                    frame.resultExposureTimeNs
+                } else {
+                    frame.exposure.exposureTimeNs
+                },
+                sensitivity = if (frame.resultSensitivity > 0) {
+                    frame.resultSensitivity
+                } else {
+                    frame.exposure.sensitivity
+                },
+                evOffset = frame.exposure.evOffset,
+            )
+        }
+        val reference = frames.firstOrNull {
+            it.role == ProcessingMetadata.ROLE_REFERENCE
+        } ?: return false
+        val metadata = HdrSaveMetadata(
+            timestamp = request.timestamp,
+            orientationDegrees = orientationDegrees,
+            frontMirror = request.configuration.camera.cameraFacing ==
+                CameraFacing.FRONT && preferencesRepository.photoFfcMirror.value,
+            iso = reference.sensitivity,
+            exposureTimeNs = reference.exposureTimeNs,
+            jpegQuality = request.jpegQuality,
+            location = request.location,
+        )
+        val accepted = hdrProcessingCoordinator.submit(
+            requestId = request.requestId,
+            cameraId = bracket.plan.cameraId,
+            digestSha256 = request.capability.blobSha256,
+            frames = frames,
+            saveMetadata = metadata,
+        ) { result ->
+            if (activeHdrRequestId == request.requestId) {
+                activeHdrRequestId = 0L
+                if (cameraState.value == CameraState.TAKING_PHOTO) {
+                    cameraState.value = CameraState.IDLE
+                }
+            }
+            when (result) {
+                is HdrProcessingResult.Saved ->
+                    emitEvent(Event.HdrPhotoSaved(result.uri))
+                is HdrProcessingResult.Failed ->
+                    emitEvent(Event.HdrPhotoError(result.reason))
+                HdrProcessingResult.Cancelled -> Unit
+            }
+        }
+        if (!accepted) {
+            onHdrCaptureFailed(request.requestId, "HDR_PROCESSOR_BUSY")
+        }
+        return accepted
     }
 
     fun isCurrentCaptureRequestState(

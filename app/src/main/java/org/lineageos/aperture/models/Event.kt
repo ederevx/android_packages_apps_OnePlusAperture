@@ -50,6 +50,20 @@ sealed interface Event {
     ) : Event
 
     /**
+     * Vendor HDR photo was saved successfully.
+     */
+    data class HdrPhotoSaved(
+        val uri: Uri,
+    ) : Event
+
+    /**
+     * Vendor HDR photo capture or processing failed.
+     */
+    data class HdrPhotoError(
+        val reason: String,
+    ) : Event
+
+    /**
      * Slow motion is unavailable or its recording failed.
      */
     data object SlowMotionError : Event

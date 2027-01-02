@@ -23,6 +23,7 @@ import android.graphics.drawable.AnimatedVectorDrawable
 import android.graphics.drawable.ColorDrawable
 import android.icu.text.DecimalFormat
 import android.net.Uri
+import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.os.Build
 import android.os.Bundle
@@ -48,6 +49,7 @@ import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
@@ -120,9 +122,11 @@ import kotlinx.coroutines.guava.await
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import org.lineageos.aperture.ext.camera2CameraControl
 import org.lineageos.aperture.ext.flashMode
 import org.lineageos.aperture.ext.mapToRange
@@ -155,6 +159,8 @@ import org.lineageos.aperture.models.FlashMode
 import org.lineageos.aperture.models.GestureAction
 import org.lineageos.aperture.models.GridMode
 import org.lineageos.aperture.models.HardwareKey
+import org.lineageos.aperture.models.HdrCapturePhase
+import org.lineageos.aperture.models.HdrCapturePolicy
 import org.lineageos.aperture.models.ManualControlPresets
 import org.lineageos.aperture.models.ManualControls
 import org.lineageos.aperture.models.ManualExposurePolicy
@@ -191,6 +197,10 @@ import org.lineageos.aperture.ui.views.PreviewBlurView
 import org.lineageos.aperture.ui.views.VerticalSlider
 import org.lineageos.aperture.utils.ExifUtils
 import org.lineageos.aperture.utils.GoogleLensUtils
+import org.lineageos.aperture.utils.HdrCaptureSupport
+import org.lineageos.aperture.utils.HdrCaptureHandler
+import org.lineageos.aperture.utils.HdrCaptureRequest
+import org.lineageos.aperture.utils.HdrProcessingPhase
 import org.lineageos.aperture.utils.ManualPhotoCaptureHandler
 import org.lineageos.aperture.utils.ManualPhotoRequest
 import org.lineageos.aperture.utils.ManualPhotoSession
@@ -229,6 +239,10 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
     private val googleLensButton by lazy { findViewById<ImageButton>(R.id.googleLensButton) }
     private val gridButton by lazy { findViewById<Button>(R.id.gridButton) }
     private val gridView by lazy { findViewById<GridView>(R.id.gridView) }
+    private val hdrProgressOverlay by lazy { findViewById<View>(R.id.hdrProgressOverlay) }
+    private val hdrProgressBar by lazy { findViewById<ProgressBar>(R.id.hdrProgressBar) }
+    private val hdrProgressText by lazy { findViewById<TextView>(R.id.hdrProgressText) }
+    private val hdrCancelButton by lazy { findViewById<Button>(R.id.hdrCancelButton) }
     private val islandView by lazy { findViewById<IslandView>(R.id.islandView) }
     private val lensSelectorLayout by lazy { findViewById<LensSelectorLayout>(R.id.lensSelectorLayout) }
     private val levelerView by lazy { findViewById<LevelerView>(R.id.levelerView) }
@@ -294,6 +308,8 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
     private val bindingRestart = MutableStateFlow(0)
     private var manualPhotoJob: Job? = null
     private var manualPhotoCaptureHandler: ManualPhotoCaptureHandler? = null
+    private var hdrPhotoJob: Job? = null
+    private var hdrPhotoCaptureHandler: HdrCaptureHandler? = null
     private data class PendingPhotoZoom(
         val cameraId: String,
         val ratio: Float,
@@ -550,6 +566,22 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
             }
         }.also {
             manualPhotoCaptureHandler = it
+        }
+
+        viewModel.hdrPhotoCaptureHandler = HdrCaptureHandler { request ->
+            if (hdrPhotoJob?.isActive == true) {
+                false
+            } else {
+                hdrPhotoJob = lifecycleScope.launch {
+                    executeHdrPhotoCapture(request)
+                }
+                true
+            }
+        }.also {
+            hdrPhotoCaptureHandler = it
+        }
+        hdrCancelButton.setOnClickListener {
+            viewModel.cancelHdrPhoto()
         }
 
         onBackPressedDispatcher.addCallback(this, slowMotionBackCallback)
@@ -989,6 +1021,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
             viewModel.interruptSlowMotion()
         }
         manualPhotoJob?.cancel()
+        viewModel.onHdrPhotoBackground()
         slowMotionBackCallback.isEnabled = false
         optionsToolbarBackCallback.isEnabled = false
         super.onStop()
@@ -997,6 +1030,7 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
     override fun onResume() {
         super.onResume()
         viewModel.setSlowMotionLaunchAllowed(isSlowMotionLaunchAllowed())
+        viewModel.onHdrPhotoForeground()
         lifecycleScope.launch {
             retryManualPhotoRelease()
         }
@@ -1008,6 +1042,12 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                 viewModel.manualPhotoCaptureHandler = null
             }
         }
+        hdrPhotoCaptureHandler?.let { handler ->
+            if (viewModel.hdrPhotoCaptureHandler === handler) {
+                viewModel.hdrPhotoCaptureHandler = null
+            }
+        }
+        hdrPhotoJob?.cancel()
         pendingManualRelease?.let { pending ->
             pendingManualRelease = null
             finishManualPhotoRelease(pending.revision)
@@ -1038,6 +1078,48 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
     protected open fun overrideInitialCameraMode(): CameraMode? = null
 
     private fun CoroutineScope.loadData() {
+        launch {
+            combine(
+                viewModel.hdrCaptureUiState,
+                viewModel.hdrProcessingUiState,
+            ) { capture, processing -> capture to processing }
+                .collect { (capture, processing) ->
+                    val processingActive = processing.phase == HdrProcessingPhase.PACKING ||
+                        processing.phase == HdrProcessingPhase.PROCESSING ||
+                        processing.phase == HdrProcessingPhase.SAVING
+                    val active = capture.active || processingActive
+                    hdrProgressOverlay.isVisible = active
+                    if (!active) {
+                        return@collect
+                    }
+                    val cancelling = capture.phase == HdrCapturePhase.CANCELLED ||
+                        processing.phase == HdrProcessingPhase.CANCELLED
+                    hdrCancelButton.isVisible = !cancelling
+                    hdrProgressBar.isIndeterminate = processingActive ||
+                        capture.phase == HdrCapturePhase.PREPARING
+                    if (!hdrProgressBar.isIndeterminate) {
+                        hdrProgressBar.max = capture.totalFrames.coerceAtLeast(1)
+                        hdrProgressBar.progress = capture.framesCaptured
+                    }
+                    hdrProgressText.text = when {
+                        processing.phase == HdrProcessingPhase.SAVING ->
+                            getString(R.string.hdr_progress_saving)
+                        processingActive ->
+                            getString(R.string.hdr_progress_processing)
+                        capture.phase == HdrCapturePhase.PREPARING ->
+                            getString(R.string.hdr_progress_preparing)
+                        capture.phase == HdrCapturePhase.CAPTURING ->
+                            getString(
+                                R.string.hdr_progress_capturing,
+                                capture.framesCaptured,
+                                capture.totalFrames,
+                            )
+                        cancelling -> getString(R.string.hdr_progress_cancelling)
+                        else -> getString(R.string.hdr_progress_preparing)
+                    }
+                }
+        }
+
         launch {
             viewModel.event.collect { event ->
                 when (event) {
@@ -1084,6 +1166,25 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                     }
 
                     is Event.SlowMotionCaptured -> onCapturedMedia(event.uri)
+
+                    is Event.HdrPhotoSaved -> {
+                        if (!viewModel.inSingleCaptureMode.value) {
+                            onCapturedMedia(event.uri)
+                        } else {
+                            openCapturePreview(event.uri, MediaType.PHOTO)
+                        }
+                    }
+
+                    is Event.HdrPhotoError -> {
+                        Snackbar.make(
+                            secondaryBottomBarLayout,
+                            event.reason,
+                            Snackbar.LENGTH_LONG,
+                        )
+                            .setAnchorView(secondaryBottomBarLayout)
+                            .setAction(android.R.string.ok) {}
+                            .show()
+                    }
 
                     is Event.FlipCameraAnimation ->
                         (flipCameraButton.drawable as AnimatedVectorDrawable).start()
@@ -2585,6 +2686,96 @@ open class CameraActivity : AppCompatActivity(R.layout.activity_camera) {
                 screenFlashView.setScreenFlashWindow(window)
                 viewFinder.controller = viewModel.cameraController
             }
+        }
+    }
+
+    private suspend fun executeHdrPhotoCapture(request: HdrCaptureRequest) {
+        val cameraManager = getSystemService(CameraManager::class.java)
+        var detached = false
+        var previewRestored = false
+
+        fun restorePreview() {
+            if (detached && !previewRestored) {
+                restoreOrdinaryPhotoPreview()
+                bindingRestart.value++
+                previewRestored = true
+                detached = false
+            }
+        }
+
+        try {
+            try {
+                if (viewModel.cameraController.flashMode == FlashMode.TORCH) {
+                    viewModel.cameraController.enableTorch(false).await()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(LOG_TAG, "Unable to disable torch for HDR photo", e)
+            }
+            screenFlashView.setController(null)
+            viewFinder.controller = null
+            viewModel.cameraController.unbind()
+            detached = true
+
+            val cameraId = request.configuration.camera.cameraId
+            val metered = withTimeout(HdrCaptureSupport.METERING_TIMEOUT_MS) {
+                HdrCaptureSupport.meter(cameraManager, cameraId)
+            }
+            val characteristics = cameraManager.getCameraCharacteristics(cameraId)
+            val plan = HdrCaptureSupport.buildPlan(
+                request.configuration.camera,
+                characteristics,
+                metered,
+            ) ?: error("HDR capture plan rejected")
+            val bracket = suspendCancellableCoroutine<HdrCapturePolicy.CapturedBracket> { continuation ->
+                val accepted = viewModel.startHdrCapture(
+                    requestId = request.requestId,
+                    plan = plan,
+                    onComplete = {
+                        if (continuation.isActive) continuation.resume(it)
+                    },
+                    onError = {
+                        if (continuation.isActive) continuation.resumeWithException(it)
+                    },
+                    onCancelled = {
+                        if (continuation.isActive) {
+                            continuation.resumeWithException(
+                                CancellationException("HDR capture cancelled"),
+                            )
+                        }
+                    },
+                )
+                if (!accepted && continuation.isActive) {
+                    continuation.resumeWithException(
+                        IllegalStateException("HDR capture busy"),
+                    )
+                }
+                continuation.invokeOnCancellation {
+                    viewModel.cancelHdrPhoto()
+                }
+            }
+            restorePreview()
+            val sensorOrientation = characteristics.get(
+                CameraCharacteristics.SENSOR_ORIENTATION
+            ) ?: 0
+            val displayRotation = captureRotation(request.screenRotation)
+            val orientation = HdrCaptureSupport.jpegOrientation(
+                sensorOrientation,
+                displayRotation,
+                request.configuration.camera.cameraFacing == CameraFacing.FRONT,
+            )
+            viewModel.submitHdrProcessing(request, bracket, orientation)
+        } catch (e: CancellationException) {
+            viewModel.onHdrCaptureCancelled(request.requestId)
+        } catch (e: Throwable) {
+            Log.w(LOG_TAG, "HDR photo capture failed", e)
+            viewModel.onHdrCaptureFailed(
+                request.requestId,
+                e.message ?: "HDR_CAPTURE_FAILED",
+            )
+        } finally {
+            restorePreview()
         }
     }
 

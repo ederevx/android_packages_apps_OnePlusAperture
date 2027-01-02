@@ -1,0 +1,263 @@
+/*
+ * SPDX-FileCopyrightText: The LineageOS Project
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+package org.lineageos.aperture.utils
+
+import android.graphics.ImageFormat
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraDevice
+import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CameraMetadata
+import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
+import android.media.ImageReader
+import android.os.Handler
+import android.os.HandlerThread
+import android.util.Size
+import android.view.Surface
+import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.suspendCancellableCoroutine
+import org.lineageos.aperture.models.Camera
+import org.lineageos.aperture.models.CameraConfiguration
+import org.lineageos.aperture.models.CameraFacing
+import org.lineageos.aperture.models.HdrCapturePolicy
+import org.lineageos.aperture.models.VendorHdrCapability
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+
+internal data class HdrCaptureRequest(
+    val requestId: Long,
+    val configuration: CameraConfiguration.Photo,
+    val capability: VendorHdrCapability,
+    val screenRotation: org.lineageos.aperture.models.Rotation,
+    val timestamp: Long,
+    val location: android.location.Location?,
+    val jpegQuality: Int,
+)
+
+internal data class MeteredExposure(
+    val exposureTimeNs: Long,
+    val sensitivity: Int,
+)
+
+internal object HdrCaptureSupport {
+    const val METERING_TIMEOUT_MS = 3_000L
+
+    suspend fun meter(cameraManager: CameraManager, cameraId: String): MeteredExposure {
+        val thread = HandlerThread("HdrMetering").apply { start() }
+        val handler = Handler(thread.looper)
+        var device: CameraDevice? = null
+        var session: CameraCaptureSession? = null
+        val reader = ImageReader.newInstance(64, 64, ImageFormat.YUV_420_888, 1)
+        try {
+            device = openDevice(cameraManager, cameraId, handler)
+            session = createSession(device, reader, handler)
+            val request = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                addTarget(reader.surface)
+                set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
+                set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
+                set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_AUTO)
+                set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_OFF)
+            }.build()
+            val result = CompletableDeferred<TotalCaptureResult>()
+            session.capture(
+                request,
+                object : CameraCaptureSession.CaptureCallback() {
+                    override fun onCaptureCompleted(
+                        captureSession: CameraCaptureSession,
+                        request: CaptureRequest,
+                        total: TotalCaptureResult,
+                    ) {
+                        result.complete(total)
+                    }
+
+                    override fun onCaptureFailed(
+                        captureSession: CameraCaptureSession,
+                        request: CaptureRequest,
+                        failure: android.hardware.camera2.CaptureFailure,
+                    ) {
+                        result.completeExceptionally(
+                            IllegalStateException("HDR metering failed: ${failure.reason}"),
+                        )
+                    }
+                },
+                handler,
+            )
+            val total = result.await()
+            val exposure = total.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+                ?: error("HDR metering missing exposure")
+            val sensitivity = total.get(CaptureResult.SENSOR_SENSITIVITY)
+                ?: error("HDR metering missing sensitivity")
+            if (exposure <= 0L || sensitivity <= 0) {
+                error("HDR metering returned invalid exposure")
+            }
+            return MeteredExposure(exposure, sensitivity)
+        } finally {
+            runCatching { session?.close() }
+            runCatching { device?.close() }
+            runCatching { reader.close() }
+            handler.removeCallbacksAndMessages(null)
+            thread.quitSafely()
+        }
+    }
+
+    fun buildPlan(
+        camera: Camera,
+        characteristics: CameraCharacteristics,
+        metered: MeteredExposure,
+    ): HdrCapturePolicy.Plan? {
+        val cameraId = camera.cameraId.toIntOrNull() ?: return null
+        val capabilities = characteristics.get(
+            CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES
+        )?.toSet() ?: emptySet()
+        val keys = camera.availableCaptureRequestKeys
+        val streamMap = characteristics.get(
+            CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP
+        ) ?: return null
+        val minFrameDuration = streamMap.getOutputMinFrameDuration(
+            ImageFormat.YUV_420_888,
+            Size(HdrCapturePolicy.QUALIFIED_WIDTH, HdrCapturePolicy.QUALIFIED_HEIGHT),
+        ) ?: return null
+        val maxFrameDuration = characteristics.get(
+            CameraCharacteristics.SENSOR_INFO_MAX_FRAME_DURATION
+        ) ?: return null
+        val exposureRange = characteristics.get(
+            CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE
+        ) ?: return null
+        val sensitivityRange = characteristics.get(
+            CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE
+        ) ?: return null
+        val sensorOrientation = characteristics.get(
+            CameraCharacteristics.SENSOR_ORIENTATION
+        ) ?: 0
+        val inputs = HdrCapturePolicy.Inputs(
+            cameraId = cameraId,
+            facingBack = camera.cameraFacing == CameraFacing.BACK,
+            sensorName = if (cameraId == 0) "imx398" else "imx371",
+            width = HdrCapturePolicy.QUALIFIED_WIDTH,
+            height = HdrCapturePolicy.QUALIFIED_HEIGHT,
+            outputFormat = HdrCapturePolicy.OUTPUT_FORMAT,
+            supportsManualSensor = capabilities.contains(
+                CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR
+            ),
+            supportsPerFrameControl =
+                CaptureRequest.SENSOR_EXPOSURE_TIME in keys &&
+                    CaptureRequest.SENSOR_SENSITIVITY in keys &&
+                    CaptureRequest.SENSOR_FRAME_DURATION in keys &&
+                    CaptureRequest.CONTROL_AE_MODE in keys,
+            supportsAeLock = CaptureRequest.CONTROL_AE_LOCK in keys,
+            supportsAwbLock = CaptureRequest.CONTROL_AWB_LOCK in keys,
+            supportsSensorTimestamp = characteristics.get(
+                CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE
+            ) != null,
+            flashDisabled = true,
+            orientationDegrees = sensorOrientation,
+            baseExposureTimeNs = metered.exposureTimeNs,
+            baseSensitivity = metered.sensitivity,
+            limits = HdrCapturePolicy.Limits(
+                exposureTimeNs = exposureRange.lower..exposureRange.upper,
+                sensitivity = sensitivityRange.lower..sensitivityRange.upper,
+                minFrameDurationNs = minFrameDuration,
+                maxFrameDurationNs = maxFrameDuration,
+            ),
+        )
+        return HdrCapturePolicy.plan(inputs)
+    }
+
+    private suspend fun openDevice(
+        cameraManager: CameraManager,
+        cameraId: String,
+        handler: Handler,
+    ): CameraDevice = suspendCancellableCoroutine { continuation ->
+        val callback = object : CameraDevice.StateCallback() {
+            override fun onOpened(camera: CameraDevice) {
+                if (!continuation.isActive) {
+                    camera.close()
+                    return
+                }
+                continuation.resume(camera)
+            }
+
+            override fun onDisconnected(camera: CameraDevice) {
+                camera.close()
+                if (continuation.isActive) {
+                    continuation.resumeWithException(
+                        IllegalStateException("HDR metering camera disconnected"),
+                    )
+                }
+            }
+
+            override fun onError(camera: CameraDevice, error: Int) {
+                camera.close()
+                if (continuation.isActive) {
+                    continuation.resumeWithException(
+                        IllegalStateException("HDR metering camera error $error"),
+                    )
+                }
+            }
+        }
+        try {
+            cameraManager.openCamera(cameraId, callback, handler)
+        } catch (error: Exception) {
+            if (continuation.isActive) {
+                continuation.resumeWithException(error)
+            }
+        }
+        continuation.invokeOnCancellation {
+            handler.post { }
+        }
+    }
+
+    private suspend fun createSession(
+        device: CameraDevice,
+        reader: ImageReader,
+        handler: Handler,
+    ): CameraCaptureSession = suspendCancellableCoroutine { continuation ->
+        @Suppress("DEPRECATION")
+        device.createCaptureSession(
+            listOf(reader.surface),
+            object : CameraCaptureSession.StateCallback() {
+                override fun onConfigured(session: CameraCaptureSession) {
+                    if (!continuation.isActive) {
+                        session.close()
+                        return
+                    }
+                    continuation.resume(session)
+                }
+
+                override fun onConfigureFailed(session: CameraCaptureSession) {
+                    if (continuation.isActive) {
+                        continuation.resumeWithException(
+                            IllegalStateException("HDR metering session failed"),
+                        )
+                    }
+                }
+            },
+            handler,
+        )
+    }
+
+    fun jpegOrientation(
+        sensorOrientation: Int,
+        displayRotation: Int,
+        front: Boolean,
+    ): Int {
+        val deviceDegrees = when (displayRotation) {
+            Surface.ROTATION_90 -> 90
+            Surface.ROTATION_180 -> 180
+            Surface.ROTATION_270 -> 270
+            else -> 0
+        }
+        val result = if (front) {
+            (sensorOrientation + deviceDegrees) % 360
+        } else {
+            (sensorOrientation - deviceDegrees + 360) % 360
+        }
+        return result
+    }
+}

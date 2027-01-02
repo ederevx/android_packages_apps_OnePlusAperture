@@ -103,6 +103,8 @@ internal object HdrCapturePolicy {
         val yRowStride: Int,
         val uvRowStride: Int,
         val uvPixelStride: Int,
+        val resultExposureTimeNs: Long = 0L,
+        val resultSensitivity: Int = 0,
     )
 
     data class CapturedBracket(

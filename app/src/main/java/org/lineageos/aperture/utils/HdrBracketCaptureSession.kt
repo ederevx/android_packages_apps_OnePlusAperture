@@ -24,6 +24,8 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import org.lineageos.aperture.models.HdrCapturePolicy
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -51,6 +53,7 @@ internal class HdrBracketCaptureSession(
     private val thread = HandlerThread("HdrBracketCapture").apply { start() }
     private val handler = Handler(thread.looper)
     private val closed = AtomicBoolean(false)
+    private val deviceClosed = CountDownLatch(1)
     private var device: CameraDevice? = null
     private var session: CameraCaptureSession? = null
     private val readers = arrayOfNulls<ImageReader>(plan.frameCount)
@@ -163,6 +166,10 @@ internal class HdrBracketCaptureSession(
                         continuation.resumeWithException(exception)
                     }
                     fail(exception)
+                }
+
+                override fun onClosed(camera: CameraDevice) {
+                    deviceClosed.countDown()
                 }
             }
             try {
@@ -328,7 +335,13 @@ internal class HdrBracketCaptureSession(
         }
         onProgress?.invoke(completedFrames)
         if (completedFrames == plan.frameCount) {
-            val frames = imageFrames.filterNotNull()
+            val frames = imageFrames.mapIndexed { index, frame ->
+                val metadata = resultMetadata[index]
+                frame?.copy(
+                    resultExposureTimeNs = metadata?.exposureTimeNs ?: 0L,
+                    resultSensitivity = metadata?.sensitivity ?: 0,
+                )
+            }.filterNotNull()
             if (frames.size == plan.frameCount) {
                 deferred?.let { completion ->
                     if (!completion.isCompleted) {
@@ -420,7 +433,15 @@ internal class HdrBracketCaptureSession(
         if (!closed.compareAndSet(false, true)) return
         withContext(NonCancellable) {
             runCatching { session?.close() }
-            runCatching { device?.close() }
+            val currentDevice = device
+            if (currentDevice != null) {
+                runCatching { currentDevice.close() }
+                try {
+                    deviceClosed.await(2, TimeUnit.SECONDS)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                }
+            }
             for (reader in readers) {
                 runCatching { reader?.close() }
             }

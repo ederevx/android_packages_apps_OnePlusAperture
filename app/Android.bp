@@ -61,6 +61,7 @@ android_app {
         "opcamera-processing",
         "opcamera-processing-aidl",
         "opcamera-processor-aidl",
+        "opcamera-processor-client",
     ],
 
     optional_uses_libs: [
