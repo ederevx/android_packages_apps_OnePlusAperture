@@ -43,6 +43,12 @@ class MediaRepository(
         }
     }
 
+    fun deleteMedia(uri: Uri): Boolean = try {
+        context.contentResolver.delete(uri, null, null) > 0
+    } catch (e: Exception) {
+        false
+    }
+
     fun broadcastNewPicture(uri: Uri) = context.sendBroadcast(Intent(ACTION_NEW_PICTURE, uri))
 
     fun broadcastNewVideo(uri: Uri) = context.sendBroadcast(Intent(ACTION_NEW_VIDEO, uri))
