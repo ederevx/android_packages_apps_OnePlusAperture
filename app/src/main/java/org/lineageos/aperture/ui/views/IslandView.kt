@@ -11,6 +11,7 @@ import android.content.Context
 import android.content.res.ColorStateList
 import android.util.AttributeSet
 import android.view.LayoutInflater
+import android.view.View
 import android.widget.FrameLayout
 import android.widget.ImageView
 import androidx.constraintlayout.widget.ConstraintLayout
@@ -45,6 +46,15 @@ class IslandView @JvmOverloads constructor(
     private var screenRotation = Rotation.ROTATION_0
 
     private val lastVisibilityState = AtomicBoolean(false)
+
+    var onVisibilityChangedCallback: ((Boolean) -> Unit)? = null
+
+    override fun onVisibilityChanged(changedView: View, visibility: Int) {
+        super.onVisibilityChanged(changedView, visibility)
+        if (changedView === this) {
+            onVisibilityChangedCallback?.invoke(visibility == View.VISIBLE)
+        }
+    }
 
     // RecyclerView
     private val adapter by lazy {
