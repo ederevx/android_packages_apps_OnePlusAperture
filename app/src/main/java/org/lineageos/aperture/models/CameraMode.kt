@@ -8,6 +8,14 @@ package org.lineageos.aperture.models
 enum class CameraMode(
     val supportedFlashModes: Set<FlashMode>,
 ) {
+    PRO(
+        setOf(
+            FlashMode.OFF,
+            FlashMode.AUTO,
+            FlashMode.ON,
+            FlashMode.SCREEN,
+        ),
+    ),
     PHOTO(
         setOf(
             FlashMode.OFF,
@@ -22,10 +30,22 @@ enum class CameraMode(
             FlashMode.TORCH,
         ),
     ),
-    QR(
+    SLOW_MOTION(
         setOf(
             FlashMode.OFF,
             FlashMode.TORCH,
         ),
     ),
+    QR(
+        setOf(
+            FlashMode.OFF,
+            FlashMode.TORCH,
+        ),
+    );
+
+    val isPhoto: Boolean
+        get() = this == PHOTO || this == PRO
+
+    val isVideo: Boolean
+        get() = this == VIDEO || this == SLOW_MOTION
 }
