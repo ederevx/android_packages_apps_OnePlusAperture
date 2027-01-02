@@ -62,8 +62,10 @@ class GridView(context: Context?, attributeSet: AttributeSet?) : View(context, a
         val width = (surface.scaleX * surface.width).roundToInt().coerceIn(0, previewView.width)
         val height = (surface.scaleY * surface.height).roundToInt().coerceIn(0, previewView.height)
 
-        val wOffset = (this.width - width) / 2F
-        val hOffset = (this.height - height) / 2F
+        // Follow the transformed preview surface: it is centred for fitCenter and aligned to the
+        // top edge for fitStart.
+        val wOffset = surface.x + surface.width / 2F - width / 2F
+        val hOffset = surface.y + surface.height / 2F - height / 2F
 
         val unitDiv = if (mode == GridMode.ON_GOLDEN_RATIO) GOLDEN_RATIO_UNIT else size.toFloat()
 

@@ -7,6 +7,11 @@ package org.lineageos.aperture.repositories
 
 import android.Manifest
 import android.content.Context
+import android.content.pm.ApplicationInfo
+import android.hardware.camera2.CameraAccessException
+import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CaptureRequest
+import android.util.Log
 import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.CameraInfo
@@ -22,6 +27,7 @@ import kotlinx.coroutines.flow.asFlow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.mapLatest
 import kotlinx.coroutines.flow.shareIn
+import kotlinx.coroutines.guava.await
 import org.lineageos.aperture.ext.permissionGranted
 import org.lineageos.aperture.models.Camera
 import org.lineageos.aperture.models.CameraFacing
@@ -41,6 +47,11 @@ class CameraRepository(
     private val cameraProvider by lazy {
         requireCameraPermission()
         ProcessCameraProvider.getInstance(context).get()
+    }
+
+    suspend fun getCameraProvider(): ProcessCameraProvider {
+        requireCameraPermission()
+        return ProcessCameraProvider.getInstance(context).await()
     }
 
     /**
@@ -134,17 +145,66 @@ class CameraRepository(
 
     private fun List<CameraInfo>.mapToCamera() = map { it.toCamera() }.sortedBy { it.cameraId }
 
-    private fun CameraInfo.toCamera() = Camera.fromCameraX(
-        this,
-        extensionsManager,
-        overlaysRepository,
-    )
+    private fun CameraInfo.toCamera(): Camera {
+        val cameraId = Camera2CameraInfo.from(this).cameraId
+
+        val camera = Camera.fromCameraX(
+            this,
+            extensionsManager,
+            overlaysRepository,
+            availableRequestKeys(cameraId),
+        )
+        if (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0 &&
+            Log.isLoggable(LOG_TAG, Log.DEBUG)
+        ) {
+            Log.d(
+                LOG_TAG,
+                "Camera $cameraId: extensions=${camera.supportedExtensionModes} " +
+                    "photoFormats=${camera.supportedPhotoOutputFormats} " +
+                    "stabilization=${camera.supportedVideoStabilizationModes} " +
+                    "hasStabilizationKey=${camera.hasVideoStabilizationRequestKey} " +
+                    "videoQualities=${camera.supportedVideoQualities.mapValues {
+                        it.value.supportedDynamicRanges
+                    }}",
+            )
+        }
+        return camera
+    }
+
+    private fun availableRequestKeys(
+        cameraId: String,
+    ): Set<CaptureRequest.Key<*>> {
+        val manager = context.getSystemService(CameraManager::class.java)
+            ?: return emptySet()
+
+        return try {
+            manager.getCameraCharacteristics(cameraId)
+                .availableCaptureRequestKeys
+                .toSet()
+        } catch (e: CameraAccessException) {
+            logRequestKeysFailure(cameraId, e)
+        } catch (e: IllegalArgumentException) {
+            logRequestKeysFailure(cameraId, e)
+        } catch (e: SecurityException) {
+            logRequestKeysFailure(cameraId, e)
+        }
+    }
+
+    private fun logRequestKeysFailure(
+        cameraId: String,
+        exception: Exception,
+    ): Set<CaptureRequest.Key<*>> {
+        Log.w(LOG_TAG, "Unable to query capture request keys for camera $cameraId", exception)
+        return emptySet()
+    }
 
     private fun requireCameraPermission() = require(
         context.permissionGranted(Manifest.permission.CAMERA)
     ) { "Camera permission not granted" }
 
     companion object {
+        private val LOG_TAG = CameraRepository::class.java.simpleName
+
         /**
          * List of main camera IDs. These should never be excluded.
          */
