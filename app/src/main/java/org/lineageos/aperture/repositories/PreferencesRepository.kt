@@ -150,11 +150,23 @@ class PreferencesRepository(
     ).asPreferenceHolder()
 
     /**
-     * Whether application-owned HDR exposure fusion is used for photos.
+     * Whether vendor HDR is requested for photos.
+     *
+     * The key defaults to false and is never rewritten automatically; existing
+     * true values are honored only after the vendor HDR UI has been shown as
+     * available (see [org.lineageos.aperture.models.PhotoHdrReadinessPolicy]).
      */
     val usePhotoHdr = primitivePreference(
         key = "use_photo_hdr",
         defaultValue = false,
+    ).asPreferenceHolder()
+
+    /**
+     * One-time marker recording that the vendor HDR UI was shown as available.
+     */
+    val prefMigrationVersion = primitivePreference(
+        key = "pref_migration_version",
+        defaultValue = 0,
     ).asPreferenceHolder()
 
     /**

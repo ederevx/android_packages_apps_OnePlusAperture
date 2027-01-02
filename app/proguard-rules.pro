@@ -28,7 +28,3 @@
 
 # Suppress warnings for the dynamically loaded camera extensions library
 -dontwarn androidx.camera.extensions.impl.advanced.**
-
-# Native HDR fusion entry point (JNI name must not be obfuscated)
--keep class org.lineageos.aperture.utils.HdrFusion { native <methods>; }
--keepclasseswithmembernames,includedescriptorclasses class org.lineageos.aperture.utils.HdrFusion { native <methods>; }

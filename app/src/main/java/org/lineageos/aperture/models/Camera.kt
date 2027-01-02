@@ -32,7 +32,6 @@ import androidx.core.util.toClosedRange
 import androidx.lifecycle.asFlow
 import org.lineageos.aperture.ext.getSupportedModes
 import org.lineageos.aperture.repositories.OverlaysRepository
-import org.lineageos.aperture.utils.HdrFusion
 import java.util.SortedMap
 import kotlin.reflect.safeCast
 
@@ -109,18 +108,6 @@ class Camera private constructor(
         hasRequestKey = CaptureRequest.CONTROL_AWB_MODE in availableCaptureRequestKeys,
     )
 
-    val supportsHdrPhotoAutoFocus: Boolean by lazy {
-        camera2CameraInfo.getCameraCharacteristic(
-            CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES
-        )?.contains(CameraMetadata.CONTROL_AF_MODE_AUTO) == true
-    }
-
-    val supportsHdrPhotoAwbLock: Boolean by lazy {
-        camera2CameraInfo.getCameraCharacteristic(
-            CameraCharacteristics.CONTROL_AWB_LOCK_AVAILABLE
-        ) == true
-    }
-
     val intrinsicZoomRatio = cameraInfo.intrinsicZoomRatio
 
     private val imageCaptureCapabilities = ImageCapture.getImageCaptureCapabilities(cameraInfo)
@@ -133,95 +120,6 @@ class Camera private constructor(
             ImageCapture.OUTPUT_FORMAT_RAW_JPEG -> PhotoOutputFormat.RAW_JPEG
             else -> error("Unknown CameraX output format $it")
         }
-    }
-
-    val supportsHdrFusionPhoto: Boolean by lazy {
-        HdrFusion.isAvailable &&
-            cameraFacing == CameraFacing.BACK &&
-            manualExposureLimits != null &&
-            supportsHdrPhotoAutoFocus &&
-            supportsHdrPhotoAwbLock &&
-            supportedWhiteBalances.isNotEmpty() &&
-            PhotoOutputFormat.JPEG in supportedPhotoOutputFormats
-    }
-
-    internal fun hdrBurstPolicyInputs(
-        photoAspectRatio: Int,
-        plannedExposures: List<org.lineageos.aperture.models.HdrFusionPolicy.Exposure> =
-            emptyList(),
-    ): org.lineageos.aperture.models.HdrBurstPolicy.Inputs {
-        val capabilities = camera2CameraInfo.getCameraCharacteristic(
-            CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES
-        )?.toSet().orEmpty()
-        val map = streamConfigurationMap
-        val jpegOutputs = map?.getOutputSizes(ImageFormat.JPEG)
-            ?.map { size ->
-                org.lineageos.aperture.models.HdrBurstPolicy.Output(
-                    width = size.width,
-                    height = size.height,
-                    minFrameDurationNs = map.getOutputMinFrameDuration(
-                        ImageFormat.JPEG,
-                        size,
-                    ),
-                    stallDurationNs = map.getOutputStallDuration(
-                        ImageFormat.JPEG,
-                        size,
-                    ),
-                )
-            }
-            .orEmpty()
-        val previewOutputs = map?.getOutputSizes(SurfaceTexture::class.java)
-            ?.map { size ->
-                org.lineageos.aperture.models.HdrBurstPolicy.Output(
-                    width = size.width,
-                    height = size.height,
-                    minFrameDurationNs = map.getOutputMinFrameDuration(
-                        SurfaceTexture::class.java,
-                        size,
-                    ),
-                    stallDurationNs = map.getOutputStallDuration(
-                        SurfaceTexture::class.java,
-                        size,
-                    ),
-                )
-            }
-            .orEmpty()
-        val requiredRequestKeys = setOf<CaptureRequest.Key<*>>(
-            CaptureRequest.CONTROL_MODE,
-            CaptureRequest.CONTROL_AE_MODE,
-            CaptureRequest.CONTROL_AWB_MODE,
-            CaptureRequest.CONTROL_AWB_LOCK,
-            CaptureRequest.CONTROL_AF_MODE,
-            CaptureRequest.FLASH_MODE,
-            CaptureRequest.SENSOR_EXPOSURE_TIME,
-            CaptureRequest.SENSOR_SENSITIVITY,
-            CaptureRequest.SENSOR_FRAME_DURATION,
-            CaptureRequest.JPEG_QUALITY,
-            CaptureRequest.JPEG_ORIENTATION,
-            CaptureRequest.SCALER_CROP_REGION,
-        )
-        val syncMaxLatency = camera2CameraInfo.getCameraCharacteristic(
-            CameraCharacteristics.SYNC_MAX_LATENCY
-        )
-        return org.lineageos.aperture.models.HdrBurstPolicy.Inputs(
-            photoEligible = supportsHdrFusionPhoto,
-            supportsManualSensor = CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR in capabilities,
-            supportsBurstCapture = CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_BURST_CAPTURE in capabilities,
-            supportsPerFrameControl = syncMaxLatency ==
-                CameraMetadata.SYNC_MAX_LATENCY_PER_FRAME_CONTROL,
-            supportsRequiredRequestKeys =
-                availableCaptureRequestKeys.containsAll(requiredRequestKeys),
-            supportsRequiredResultKeys = hasManualSensorCapability && map != null,
-            hasZoomControl = CaptureRequest.SCALER_CROP_REGION in availableCaptureRequestKeys,
-            hasOrientationControl = CaptureRequest.JPEG_ORIENTATION in availableCaptureRequestKeys,
-            photoAspectRatio = when (photoAspectRatio) {
-                AspectRatio.RATIO_16_9 -> 16.0 / 9.0
-                else -> 4.0 / 3.0
-            },
-            jpegOutputs = jpegOutputs,
-            previewOutputs = previewOutputs,
-            plannedExposures = plannedExposures,
-        )
     }
 
     private val supportedVideoFrameRates = cameraInfo.supportedFrameRateRanges.mapNotNull {

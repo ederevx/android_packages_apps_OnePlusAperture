@@ -63,6 +63,7 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.mapLatest
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.runningFold
 import kotlinx.coroutines.flow.shareIn
@@ -96,7 +97,6 @@ import org.lineageos.aperture.models.FlashMode
 import org.lineageos.aperture.models.FlashRouting
 import org.lineageos.aperture.models.GridMode
 import org.lineageos.aperture.models.HardwareKey
-import org.lineageos.aperture.models.HdrFusionPolicy
 import org.lineageos.aperture.models.HotPixelMode
 import org.lineageos.aperture.models.IslandItem
 import org.lineageos.aperture.models.ManualControlPresets
@@ -105,6 +105,8 @@ import org.lineageos.aperture.models.ManualExposurePolicy
 import org.lineageos.aperture.models.ManualPhotoOwnership
 import org.lineageos.aperture.models.NoiseReductionMode
 import org.lineageos.aperture.models.PhotoCapabilityPolicy
+import org.lineageos.aperture.models.PhotoHdrReadinessPolicy
+import org.lineageos.aperture.models.VendorHdrCapability
 import org.lineageos.aperture.models.PhotoOutputFormat
 import org.lineageos.aperture.models.PreferenceReconciliationPolicy
 import org.lineageos.aperture.models.PreferenceToggleGuard
@@ -119,9 +121,6 @@ import org.lineageos.aperture.models.VideoDynamicRange
 import org.lineageos.aperture.qr.QrImageAnalyzer
 import org.lineageos.aperture.repositories.CameraRepository
 import org.lineageos.aperture.utils.CameraSoundsUtils
-import org.lineageos.aperture.utils.HdrFusion
-import org.lineageos.aperture.utils.HdrPhotoCaptureHandler
-import org.lineageos.aperture.utils.HdrPhotoRequest
 import org.lineageos.aperture.utils.ManualPhotoCaptureHandler
 import org.lineageos.aperture.utils.ManualPhotoRequest
 import org.lineageos.aperture.utils.SlowMotionSession
@@ -181,16 +180,12 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
     internal var manualPhotoCaptureHandler: ManualPhotoCaptureHandler? = null
 
     /**
-     * Handler that owns the dedicated exposure-bracket session for HDR photos.
-     */
-    internal var hdrPhotoCaptureHandler: HdrPhotoCaptureHandler? = null
-
-    /**
      * Whether a dedicated manual still session currently owns the camera.
      */
     private val manualPhotoOwnership = ManualPhotoOwnership()
 
-    private val hdrPhotoOwnership = ManualPhotoOwnership()
+    /** Vendor HDR readiness reported by OpCameraProcessor; null means unavailable. */
+    private val vendorHdrCapability = MutableStateFlow<VendorHdrCapability?>(null)
 
     private val _slowMotionProfile = MutableStateFlow<SlowMotionProfile?>(null)
     val slowMotionProfile = _slowMotionProfile.asStateFlow()
@@ -625,19 +620,15 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
         cameraConfiguration,
         manualControls,
     ) { supportedFlashModes, wantedFlashMode, forceTorch, cameraConfiguration, manualControls ->
-        if (cameraConfiguration is CameraConfiguration.Photo && cameraConfiguration.hdrFusion) {
-            FlashMode.OFF
-        } else {
-            FlashRouting.effectiveFlashMode(
-                requestedMode = wantedFlashMode,
-                supportedModes = supportedFlashModes,
-                hasManualControls = manualControls != null,
-                forceTorch = forceTorch,
-                mode = cameraConfiguration.cameraMode,
-                cameraSupportsTorch = FlashMode.TORCH in
-                    cameraConfiguration.camera.supportedFlashModes,
-            )
-        }
+        FlashRouting.effectiveFlashMode(
+            requestedMode = wantedFlashMode,
+            supportedModes = supportedFlashModes,
+            hasManualControls = manualControls != null,
+            forceTorch = forceTorch,
+            mode = cameraConfiguration.cameraMode,
+            cameraSupportsTorch = FlashMode.TORCH in
+                cameraConfiguration.camera.supportedFlashModes,
+        )
     }
         .flowOn(Dispatchers.IO)
         .stateIn(
@@ -658,7 +649,6 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
     ) { cameraState, cameraMode, manualControls, isSlowMotionActive, cameraConfiguration ->
         (!isSlowMotionActive || cameraMode == CameraMode.SLOW_MOTION) &&
                 manualControls == null &&
-                !(cameraConfiguration is CameraConfiguration.Photo && cameraConfiguration.hdrFusion) &&
                 (cameraState == CameraState.IDLE || cameraMode == CameraMode.VIDEO)
     }
         .flowOn(Dispatchers.IO)
@@ -1005,7 +995,7 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
         val supportsUltraHdr = photo?.camera?.supportedPhotoOutputFormats?.contains(
             PhotoOutputFormat.JPEG_ULTRA_HDR
         ) == true
-        val visible = photo?.hdrFusion != true && PhotoCapabilityPolicy.shouldShowUltraHdrShortcut(
+        val visible = PhotoCapabilityPolicy.shouldShowUltraHdrShortcut(
             cameraMode = configuration.cameraMode,
             extensionMode = photo?.extensionMode ?: ExtensionMode.NONE,
             inSingleCapture = inSingleCapture,
@@ -1015,8 +1005,7 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
         PhotoUltraHdrUiState(
             visible = visible,
             enabled = visible && state == CameraState.IDLE,
-            selected = photo?.hdrFusion != true &&
-                PhotoCapabilityPolicy.isUltraHdrSelected(photo?.photoOutputFormat),
+            selected = PhotoCapabilityPolicy.isUltraHdrSelected(photo?.photoOutputFormat),
         )
     }.combine(preferenceToggleGuard.inFlight) { uiState, toggleInFlight ->
         uiState.copy(enabled = uiState.enabled && !toggleInFlight)
@@ -1038,20 +1027,41 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
         val selected: Boolean,
     )
 
-    val photoHdrUiState = combine(
+    private val photoHdrAvailability = combine(
         cameraConfiguration,
-        cameraState,
         inSingleCaptureMode,
-    ) { configuration, state, inSingleCapture ->
+        vendorHdrCapability,
+    ) { configuration, inSingleCapture, capability ->
         val photo = configuration as? CameraConfiguration.Photo
-        val visible = configuration.cameraMode == CameraMode.PHOTO &&
+        val uiAvailable = configuration.cameraMode == CameraMode.PHOTO &&
             photo != null &&
-            photo.camera.supportsHdrFusionPhoto &&
-            !inSingleCapture
-        val selected = photo?.hdrFusion == true
+            !inSingleCapture &&
+            PhotoHdrReadinessPolicy.isReady(
+                capability = capability,
+                cameraId = photo.camera.cameraId,
+            )
+        photo to uiAvailable
+    }
+
+    val photoHdrUiState = combine(
+        photoHdrAvailability,
+        cameraState,
+        preferencesRepository.usePhotoHdr,
+        preferencesRepository.prefMigrationVersion,
+    ) { availability, state, stored, migrationVersion ->
+        val photo = availability.first
+        val uiAvailable = availability.second && photo != null
+        val visible = uiAvailable
+        val selected = visible &&
+            PhotoHdrReadinessPolicy.effectiveRequested(
+                stored = stored,
+                uiAvailable = uiAvailable,
+                migrationVersion = migrationVersion,
+            )
         val enabled = visible &&
+            photo != null &&
             state == CameraState.IDLE &&
-            photo?.photoOutputFormat == PhotoOutputFormat.JPEG &&
+            photo.photoOutputFormat == PhotoOutputFormat.JPEG &&
             photo.extensionMode == ExtensionMode.NONE &&
             photo.photoCaptureMode != ImageCapture.CAPTURE_MODE_ZERO_SHUTTER_LAG &&
             !preferencesRepository.enableRawImageCapture.value
@@ -1063,6 +1073,18 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
     }.combine(preferenceToggleGuard.inFlight) { uiState, toggleInFlight ->
         uiState.copy(enabled = uiState.enabled && !toggleInFlight)
     }
+        .onEach { uiState ->
+            if (uiState.visible) {
+                val current = preferencesRepository.prefMigrationVersion.value
+                val next = PhotoHdrReadinessPolicy.migrationVersionAfterUiShown(
+                    currentVersion = current,
+                    uiAvailable = true,
+                )
+                if (next != current) {
+                    preferencesRepository.prefMigrationVersion.value = next
+                }
+            }
+        }
         .flowOn(Dispatchers.IO)
         .stateIn(
             viewModelScope,
@@ -1073,6 +1095,16 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
                 selected = false,
             ),
         )
+
+    /**
+     * Record vendor HDR capability reported by OpCameraProcessor.
+     *
+     * The migration marker is written only once the vendor HDR UI has been
+     * shown as available; `use_photo_hdr` itself is never rewritten here.
+     */
+    fun onVendorHdrCapabilityChanged(capability: VendorHdrCapability?) {
+        vendorHdrCapability.value = capability
+    }
 
     // Video
 
@@ -1727,8 +1759,7 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
     fun takePhoto() {
         if (cameraState.value != CameraState.IDLE ||
             !_captureRequestReady.value ||
-            manualPhotoOwnership.isOwned ||
-            hdrPhotoOwnership.isOwned
+            manualPhotoOwnership.isOwned
         ) {
             return
         }
@@ -1764,8 +1795,7 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
         val stillExposure = plan?.stillExposure
         val manualSessionCapture =
             stillExposure != null && imageOutputFormat == ImageCapture.OUTPUT_FORMAT_JPEG
-        val hdrSessionCapture = photoConfiguration?.hdrFusion == true && requestState != null
-        val dedicatedSessionCapture = manualSessionCapture || hdrSessionCapture
+        val dedicatedSessionCapture = manualSessionCapture
 
         val mimeType = when (imageOutputFormat) {
             ImageCapture.OUTPUT_FORMAT_JPEG,
@@ -1900,32 +1930,6 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
                             ImageCaptureException(
                                 ImageCapture.ERROR_CAPTURE_FAILED,
                                 "Manual photo session unavailable",
-                                null,
-                            )
-                        )
-                        cameraState.value = CameraState.IDLE
-                    }
-                    return
-                }
-
-                if (photoConfiguration?.hdrFusion == true && requestState != null) {
-                    val accepted = hdrPhotoCaptureHandler?.submit(
-                        HdrPhotoRequest(
-                            bindingRevision = requestState.configurationRevision,
-                            requestRevision = requestState.revision,
-                            configuration = photoConfiguration,
-                            zoomRatio = zoomState.value?.zoomRatio,
-                            rotation = screenRotation.value,
-                            timestamp = timestamp,
-                            location = if (inSingleCaptureMode.value) null else location.value,
-                            callback = onImageSavedCallback,
-                        )
-                    ) == true
-                    if (!accepted) {
-                        onImageSavedCallback.onError(
-                            ImageCaptureException(
-                                ImageCapture.ERROR_CAPTURE_FAILED,
-                                "HDR photo session unavailable",
                                 null,
                             )
                         )
@@ -2759,7 +2763,6 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
 
         if (photo.cameraMode != CameraMode.PHOTO ||
             inSingleCaptureMode.value ||
-            photo.hdrFusion ||
             photo.extensionMode != ExtensionMode.NONE ||
             PhotoOutputFormat.JPEG_ULTRA_HDR !in photo.camera.supportedPhotoOutputFormats ||
             photo.photoOutputFormat !in setOf(
@@ -2779,18 +2782,11 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
     }
 
     /**
-     * Toggle application-owned photo HDR exposure fusion.
+     * Toggle vendor photo HDR when OpCameraProcessor has reported it ready.
      */
     fun togglePhotoHdr(): Boolean {
-        val photo = _cameraConfiguration.value as? CameraConfiguration.Photo ?: return false
-
-        if (photo.cameraMode != CameraMode.PHOTO ||
-            inSingleCaptureMode.value ||
-            !photo.camera.supportsHdrFusionPhoto ||
-            photo.extensionMode != ExtensionMode.NONE ||
-            preferencesRepository.enableRawImageCapture.value ||
-            photo.photoCaptureMode == ImageCapture.CAPTURE_MODE_ZERO_SHUTTER_LAG ||
-            (!photo.hdrFusion && photo.photoOutputFormat != PhotoOutputFormat.JPEG) ||
+        val uiState = photoHdrUiState.value
+        if (!uiState.visible ||
             preferenceToggleGuard.isInFlight ||
             !canRestartCamera()
         ) {
@@ -3212,63 +3208,6 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
         return true
     }
 
-    internal fun beginHdrPhotoOwnership(request: HdrPhotoRequest): Boolean {
-        val state = captureRequestSession.requestState ?: return false
-        if (!hdrPhotoOwnership.acquire(
-                requestRevision = request.requestRevision,
-                currentRevision = state.revision,
-                requestReady = captureRequestSession.requestReady,
-                bindingMatches = state.configurationRevision == request.bindingRevision,
-                configurationMatches = state.configuration === request.configuration,
-                controlsMatch = true,
-            )
-        ) {
-            return false
-        }
-        if (!captureRequestSession.endBinding(request.bindingRevision)) {
-            hdrPhotoOwnership.release(request.requestRevision)
-            return false
-        }
-        syncCaptureRequestSession()
-        return true
-    }
-
-    internal fun hasHdrPhotoOwnership(requestRevision: Long): Boolean =
-        hdrPhotoOwnership.owns(requestRevision)
-
-    internal fun hdrPhotoOwnershipRevision(): Long? =
-        hdrPhotoOwnership.ownedRevision()
-
-    internal fun endHdrPhotoOwnership(requestRevision: Long): Boolean {
-        val released = hdrPhotoOwnership.release(requestRevision)
-        if (released) {
-            syncCaptureRequestSession()
-        }
-        return released
-    }
-
-    internal fun abortUnstartedHdrPhotoCapture() {
-        if (!hdrPhotoOwnership.isOwned && cameraState.value == CameraState.TAKING_PHOTO) {
-            cameraState.value = CameraState.IDLE
-        }
-    }
-
-    internal fun completeHdrPhotoCapture(requestRevision: Long): Boolean {
-        if (!hdrPhotoOwnership.owns(requestRevision)) {
-            return false
-        }
-        if (cameraState.value == CameraState.TAKING_PHOTO) {
-            cameraState.value = CameraState.IDLE
-        }
-        return true
-    }
-
-    internal fun onHdrPhotoReleaseFailed(requestRevision: Long) {
-        if (hdrPhotoOwnership.owns(requestRevision)) {
-            emitEvent(Event.CameraConfigurationError)
-        }
-    }
-
     internal fun onManualPhotoReleaseFailed(requestRevision: Long) {
         if (manualPhotoOwnership.owns(requestRevision)) {
             emitEvent(Event.CameraConfigurationError)
@@ -3277,7 +3216,6 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
 
     internal fun abortUnstartedManualPhotoCapture() {
         if (!manualPhotoOwnership.isOwned &&
-            !hdrPhotoOwnership.isOwned &&
             cameraState.value == CameraState.TAKING_PHOTO
         ) {
             cameraState.value = CameraState.IDLE
@@ -3289,7 +3227,6 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
         state: CaptureRequestSession.State<CameraConfiguration, ManualControls>,
         configuration: CameraConfiguration,
     ): Boolean = !manualPhotoOwnership.isOwned &&
-            !hdrPhotoOwnership.isOwned &&
             captureRequestSession.isCurrentRequestState(
                 bindingRevision,
                 state,
@@ -3315,7 +3252,7 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
     }
 
     fun onCaptureRequestApplied(revision: Long) {
-        if (manualPhotoOwnership.isOwned || hdrPhotoOwnership.isOwned) {
+        if (manualPhotoOwnership.isOwned) {
             return
         }
         if (captureRequestSession.onRequestApplied(revision)) {
@@ -3326,7 +3263,7 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
     fun onCaptureRequestFailed(
         revision: Long,
     ): CaptureRequestSession.FailureKind? {
-        if (manualPhotoOwnership.isOwned || hdrPhotoOwnership.isOwned) {
+        if (manualPhotoOwnership.isOwned) {
             return null
         }
         return captureRequestSession.onRequestFailed(revision)?.also {
@@ -3614,47 +3551,15 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
                 extensionMode = extensionMode,
                 isPro = isPro,
             )
-            val hdrFusion = preferencesRepository.usePhotoHdr.value &&
-                HdrFusionPolicy.supportsPhotoHdr(
-                    HdrFusionPolicy.Inputs(
-                        cameraMode = cameraMode,
-                        facing = camera.cameraFacing,
-                        nativeAvailable = HdrFusion.isAvailable,
-                        inSingleCapture = inSingleCaptureMode.value,
-                        hasManualExposure = camera.manualExposureLimits != null,
-                        hasAutoFocus = camera.supportsHdrPhotoAutoFocus,
-                        hasAwbLock = camera.supportsHdrPhotoAwbLock,
-                        hasFixedWhiteBalance = camera.supportedWhiteBalances.isNotEmpty(),
-                        supportsJpeg = PhotoOutputFormat.JPEG in camera.supportedPhotoOutputFormats,
-                        rawEnabled = preferencesRepository.enableRawImageCapture.value,
-                        ultraHdrSelected = requestedPhotoOutputFormat ==
-                            PhotoOutputFormat.JPEG_ULTRA_HDR,
-                        hasExtension = extensionMode != ExtensionMode.NONE,
-                        captureModeIsZsl = photoCaptureMode ==
-                            ImageCapture.CAPTURE_MODE_ZERO_SHUTTER_LAG,
-                    )
-                )
-            val photoOutputFormat = if (hdrFusion) {
-                PhotoOutputFormat.JPEG
-            } else {
-                requestedPhotoOutputFormat
-            }
-            val effectiveCaptureMode = if (hdrFusion) {
-                ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY
-            } else {
-                photoCaptureMode
-            }
-
             CameraConfiguration.Photo(
                 camera = camera,
                 cameraMode = cameraMode,
                 extensionMode = extensionMode,
-                camera2Options = buildPhotoCamera2Options(camera, effectiveCaptureMode),
-                photoCaptureMode = effectiveCaptureMode,
+                camera2Options = buildPhotoCamera2Options(camera, photoCaptureMode),
+                photoCaptureMode = photoCaptureMode,
                 photoAspectRatio = preferencesRepository.photoAspectRatio.value,
                 enableHighResolution = overlaysRepository.enableHighResolution,
-                photoOutputFormat = photoOutputFormat,
-                hdrFusion = hdrFusion,
+                photoOutputFormat = requestedPhotoOutputFormat,
             )
         }
 
