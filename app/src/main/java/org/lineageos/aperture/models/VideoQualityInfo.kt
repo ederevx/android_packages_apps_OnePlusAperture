@@ -12,9 +12,11 @@ import androidx.camera.video.Quality
  * @param quality The quality
  * @param supportedFrameRates The supported frame rates for this quality
  * @param supportedDynamicRanges The supported dynamic ranges for this quality
+ * @param previewAspectRatio The [PreviewAspectRatio] this quality is recorded at
  */
 data class VideoQualityInfo(
     val quality: Quality,
     val supportedFrameRates: Set<FrameRate>,
     val supportedDynamicRanges: Set<VideoDynamicRange>,
+    val previewAspectRatio: PreviewAspectRatio,
 )
