@@ -56,9 +56,12 @@ class HdrCaptureControllerTest {
         private val gate: CompletableDeferred<Unit>? = null,
         private val fail: Throwable? = null,
         private val releaseResult: Boolean = true,
+        private val releaseGate: CompletableDeferred<Unit>? = null,
+        private val invalidBracket: Boolean = false,
     ) : HdrBracketCaptureBackend {
         var started = false
         var closed = false
+        var releaseStarted = false
         var progressCalls = 0
 
         override suspend fun capture(
@@ -72,10 +75,31 @@ class HdrCaptureControllerTest {
             fail?.let { throw it }
             progressCalls = plan.frameCount
             onProgress(plan.frameCount)
-            return HdrCapturePolicy.CapturedBracket(plan, emptyList())
+            val frames = if (invalidBracket) {
+                emptyList()
+            } else {
+                plan.exposures.map { exposure ->
+                    HdrCapturePolicy.CapturedFrame(
+                        index = exposure.index,
+                        exposure = exposure,
+                        timestampNs = 0L,
+                        width = plan.width,
+                        height = plan.height,
+                        y = ByteArray(0),
+                        u = ByteArray(0),
+                        v = ByteArray(0),
+                        yRowStride = plan.width,
+                        uvRowStride = plan.width / 2,
+                        uvPixelStride = 1,
+                    )
+                }
+            }
+            return HdrCapturePolicy.CapturedBracket(plan, frames)
         }
 
         override suspend fun closeAndAwaitRelease(): Boolean {
+            releaseStarted = true
+            releaseGate?.await()
             closed = true
             return releaseResult
         }
@@ -183,6 +207,39 @@ class HdrCaptureControllerTest {
             controller.uiState.value.errorMessage,
         )
         assertTrue(backend.closed)
+    }
+
+    @Test
+    fun rejectsStartWhileReleaseIsStillInProgress() = runBlocking {
+        val gate = CompletableDeferred<Unit>()
+        val releaseGate = CompletableDeferred<Unit>()
+        val backend = FakeBackend(gate = gate, releaseGate = releaseGate)
+        val controller = HdrCaptureController(this) { backend }
+        assertTrue(controller.start(20L, testPlan(), {}, { }))
+        while (!backend.started) yield()
+        controller.cancel()
+        while (!backend.releaseStarted) yield()
+        assertFalse(controller.start(21L, testPlan(), {}, { }))
+        releaseGate.complete(Unit)
+        while (!backend.closed) yield()
+        while (controller.uiState.value.phase != HdrCapturePhase.CANCELLED) {
+            yield()
+        }
+    }
+
+    @Test
+    fun rejectsInvalidBracketWithoutCompleting() = runBlocking {
+        val backend = FakeBackend(invalidBracket = true)
+        var captured: HdrCapturePolicy.CapturedBracket? = null
+        var error: Throwable? = null
+        val controller = HdrCaptureController(this) { backend }
+        assertTrue(controller.start(22L, testPlan(), { captured = it }, { error = it }))
+        while (controller.uiState.value.phase != HdrCapturePhase.FAILED) {
+            yield()
+        }
+        assertNull(captured)
+        assertNotNull(error)
+        assertEquals("HDR_BRACKET_INVALID", controller.uiState.value.errorMessage)
     }
 
     @Test

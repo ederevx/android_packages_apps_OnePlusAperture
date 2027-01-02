@@ -3432,7 +3432,10 @@ class CameraViewModel(application: Application) : ApertureViewModel(application)
         }
         val reference = frames.firstOrNull {
             it.role == ProcessingMetadata.ROLE_REFERENCE
-        } ?: return false
+        } ?: run {
+            onHdrCaptureFailed(request.requestId, "HDR_BRACKET_INVALID")
+            return false
+        }
         val metadata = HdrSaveMetadata(
             timestamp = request.timestamp,
             orientationDegrees = orientationDegrees,

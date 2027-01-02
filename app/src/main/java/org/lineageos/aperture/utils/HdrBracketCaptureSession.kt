@@ -78,7 +78,12 @@ internal class HdrBracketCaptureSession(
         deferred = completion
         try {
             opening = true
-            val camera = openCamera()
+            val camera = try {
+                openCamera()
+            } catch (e: Throwable) {
+                opening = false
+                throw e
+            }
             opening = false
             deviceOpened = true
             device = camera
@@ -185,6 +190,7 @@ internal class HdrBracketCaptureSession(
             try {
                 cameraManager.openCamera(cameraId, callback, handler)
             } catch (e: Exception) {
+                opening = false
                 if (continuation.isActive) {
                     continuation.resumeWithException(e)
                 }
@@ -474,7 +480,4 @@ internal class HdrBracketCaptureSession(
         }
     }
 
-    companion object {
-        private const val LOG_TAG = "HdrBracketCapture"
-    }
 }

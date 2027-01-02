@@ -295,7 +295,19 @@ internal class HdrProcessingCoordinator private constructor(
                 if (released) {
                     runCatching { pending.input.close() }
                     runCatching { pending.output.close() }
-                    synchronized(lock) { quarantine.remove(pending) }
+                    synchronized(lock) {
+                        quarantine.remove(pending)
+                        val current = _state.value
+                        if (current.phase == HdrProcessingPhase.DRAINING &&
+                            current.requestId == pending.requestId
+                        ) {
+                            _state.value = HdrProcessingUiState(
+                                phase = HdrProcessingPhase.FAILED,
+                                requestId = pending.requestId,
+                                errorMessage = "RELEASE_UNCONFIRMED",
+                            )
+                        }
+                    }
                     return@launch
                 }
                 delay(RELEASE_POLL_MS)

@@ -57,7 +57,7 @@ internal class HdrCaptureController(
         onError: (Throwable) -> Unit,
         onCancelled: () -> Unit = {},
     ): Boolean {
-        if (_uiState.value.active) return false
+        if (_uiState.value.active || job?.isCompleted == false) return false
         activeRequestId = requestId
         activePlan = plan
         cancellationEvent = HdrCaptureEvent.Cancel
@@ -129,11 +129,31 @@ internal class HdrCaptureController(
             if (activeRequestId == requestId) {
                 job = null
             }
-            if (failure == null && captured != null) {
-                _uiState.update {
-                    HdrCaptureStateMachine.reduce(it, HdrCaptureEvent.Complete)
+            val bracket = captured
+            if (failure == null && bracket != null) {
+                val frameIndices = bracket.frames.map { it.index }
+                val validBracket =
+                    bracket.plan == plan &&
+                        bracket.frames.size == plan.frameCount &&
+                        frameIndices.toSet().size == plan.frameCount &&
+                        bracket.frames.all { frame ->
+                            val expected = plan.exposures.getOrNull(frame.index)
+                            expected != null && expected == frame.exposure
+                        }
+                if (!validBracket) {
+                    _uiState.update {
+                        HdrCaptureStateMachine.reduce(
+                            it,
+                            HdrCaptureEvent.Fail("HDR_BRACKET_INVALID"),
+                        )
+                    }
+                    onError(IllegalStateException("HDR_BRACKET_INVALID"))
+                } else {
+                    _uiState.update {
+                        HdrCaptureStateMachine.reduce(it, HdrCaptureEvent.Complete)
+                    }
+                    onComplete(bracket)
                 }
-                onComplete(captured)
             } else if (failure is CancellationException && !notifyError) {
                 onCancelled()
             } else if (notifyError) {
