@@ -131,6 +131,11 @@ class OverlaysRepository(private val context: Context) {
      */
     val enableHighResolution = getBoolean(R.bool.config_enableHighResolution)
 
+    /**
+     * @see R.array.config_vendorVideoHdrCameraIds
+     */
+    val vendorVideoHdrCameraIds = getStringArray(R.array.config_vendorVideoHdrCameraIds).toSet()
+
     private fun getBoolean(id: Int) = rroResources.firstNotNullOfOrNull {
         runCatching {
             it.getBoolean(id)
