@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+     SPDX-FileCopyrightText: The LineageOS Project
+     SPDX-License-Identifier: Apache-2.0
+-->
+<resources>
+    <dimen name="camera_pro_dropdown_margin">4dp</dimen>
+    <dimen name="camera_pro_trigger_width">64dp</dimen>
+    <dimen name="camera_pro_trigger_height">48dp</dimen>
+    <dimen name="camera_pro_trigger_gap">8dp</dimen>
+    <dimen name="camera_pro_trigger_corner_radius">24dp</dimen>
+    <dimen name="camera_pro_trigger_padding">12dp</dimen>
+    <dimen name="secondary_toolbar_button_width">96dp</dimen>
+</resources>
