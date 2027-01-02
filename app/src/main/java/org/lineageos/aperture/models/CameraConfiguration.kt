@@ -77,6 +77,7 @@ sealed interface CameraConfiguration {
      */
     data class Photo(
         override val camera: Camera,
+        override val cameraMode: CameraMode,
         override val extensionMode: Int,
         override val camera2Options: Camera2Options,
         val photoCaptureMode: Int,
@@ -84,7 +85,9 @@ sealed interface CameraConfiguration {
         val enableHighResolution: Boolean,
         val photoOutputFormat: PhotoOutputFormat,
     ) : CameraConfiguration {
-        override val cameraMode = CameraMode.PHOTO
+        init {
+            require(cameraMode.isPhoto)
+        }
     }
 
     /**
@@ -95,17 +98,26 @@ sealed interface CameraConfiguration {
      * @param videoDynamicRange The [VideoDynamicRange] to use
      * @param videoMirrorMode The [VideoMirrorMode] to use
      * @param enableVideoStabilization Whether to enable video stabilization or not
+     * @param slowMotionProfile The selected validated slow-motion profile, or null for automatic
+     *   selection in slow motion and ordinary Video mode
      */
     data class Video(
         override val camera: Camera,
+        override val cameraMode: CameraMode,
         override val camera2Options: Camera2Options,
         val videoQuality: Quality,
         val videoFrameRate: FrameRate?,
         val videoDynamicRange: VideoDynamicRange,
         val videoMirrorMode: VideoMirrorMode,
         val enableVideoStabilization: Boolean,
+        val vendorHdrEnabled: Boolean = false,
+        val slowMotionProfile: SlowMotionProfile? = null,
     ) : CameraConfiguration {
-        override val cameraMode = CameraMode.VIDEO
+        init {
+            require(cameraMode.isVideo)
+            require(slowMotionProfile == null || cameraMode == CameraMode.SLOW_MOTION)
+        }
+
         override val extensionMode = ExtensionMode.NONE
     }
 
