@@ -88,8 +88,10 @@ class PreferencesRepository(
         defaultValue = CameraMode.PHOTO,
         enumMapper = {
             when (it) {
+                CameraMode.PRO -> "pro"
                 CameraMode.PHOTO -> "photo"
                 CameraMode.VIDEO -> "video"
+                CameraMode.SLOW_MOTION -> "slow_motion"
                 CameraMode.QR -> "qr"
             }
         },
@@ -145,6 +147,26 @@ class PreferencesRepository(
     val usePhotoJpegUltraHdr = primitivePreference(
         key = "use_photo_jpeg_ultra_hdr",
         defaultValue = true,
+    ).asPreferenceHolder()
+
+    /**
+     * Whether vendor HDR is requested for photos.
+     *
+     * The key defaults to false and is never rewritten automatically; existing
+     * true values are honored only after the vendor HDR UI has been shown as
+     * available (see [org.lineageos.aperture.models.PhotoHdrReadinessPolicy]).
+     */
+    val usePhotoHdr = primitivePreference(
+        key = "use_photo_hdr",
+        defaultValue = false,
+    ).asPreferenceHolder()
+
+    /**
+     * One-time marker recording that the vendor HDR UI was shown as available.
+     */
+    val prefMigrationVersion = primitivePreference(
+        key = "pref_migration_version",
+        defaultValue = 0,
     ).asPreferenceHolder()
 
     /**
@@ -304,6 +326,14 @@ class PreferencesRepository(
     val videoStabilization = primitivePreference(
         key = "video_stabilization",
         defaultValue = true,
+    ).asPreferenceHolder()
+
+    /**
+     * Whether vendor in-sensor video HDR (tone-mapped to 8-bit SDR) is requested.
+     */
+    val vendorVideoHdr = primitivePreference(
+        key = "vendor_video_hdr",
+        defaultValue = false,
     ).asPreferenceHolder()
 
     /**
