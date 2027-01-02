@@ -1,0 +1,441 @@
+/*
+ * SPDX-FileCopyrightText: The LineageOS Project
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+package org.lineageos.aperture.utils
+
+import android.graphics.ImageFormat
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CameraDevice
+import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CameraMetadata
+import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
+import android.media.Image
+import android.media.ImageReader
+import android.os.Handler
+import android.os.HandlerThread
+import android.util.Log
+import android.view.Surface
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import org.lineageos.aperture.models.HdrCapturePolicy
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+
+/**
+ * Minimal capture-only Camera2 session for the qualified three-exposure HDR
+ * bracket. Companion exposures target only offscreen YUV_420_888 readers;
+ * the optional preview surface is never a companion target. No JPEG output,
+ * alignment, fusion, gamma or tone-mapping happens here.
+ */
+internal class HdrBracketCaptureSession(
+    private val cameraManager: CameraManager,
+    private val cameraId: String,
+    private val previewSurface: Surface?,
+    private val plan: HdrCapturePolicy.Plan,
+) : HdrBracketCaptureBackend {
+    private data class CaptureTag(val index: Int)
+
+    private data class ResultMetadata(
+        val timestampNs: Long,
+        val exposureTimeNs: Long,
+        val sensitivity: Int,
+    )
+
+    private val thread = HandlerThread("HdrBracketCapture").apply { start() }
+    private val handler = Handler(thread.looper)
+    private val closed = AtomicBoolean(false)
+    private var device: CameraDevice? = null
+    private var session: CameraCaptureSession? = null
+    private val readers = arrayOfNulls<ImageReader>(plan.frameCount)
+    private val imageFrames = arrayOfNulls<HdrCapturePolicy.CapturedFrame>(
+        plan.frameCount,
+    )
+    private val resultMetadata = arrayOfNulls<ResultMetadata>(plan.frameCount)
+    private var deferred: CompletableDeferred<HdrCapturePolicy.CapturedBracket>? = null
+    private var onProgress: ((Int) -> Unit)? = null
+    private var completedFrames = 0
+    private var failure: Throwable? = null
+
+    override suspend fun capture(
+        plan: HdrCapturePolicy.Plan,
+        onProgress: (Int) -> Unit,
+    ): HdrCapturePolicy.CapturedBracket {
+        check(!closed.get()) { "HDR capture session is closed" }
+        check(plan == this.plan) { "HDR capture plan mismatch" }
+        this.onProgress = onProgress
+        val completion = CompletableDeferred<HdrCapturePolicy.CapturedBracket>()
+        deferred = completion
+        try {
+            val camera = openCamera()
+            device = camera
+            createReaders()
+            val captureSession = createSession(camera)
+            session = captureSession
+            val requests = plan.exposures.map { exposure ->
+                val reader = readers[exposure.index]
+                    ?: error("HDR YUV reader is unavailable")
+                val builder = camera.createCaptureRequest(
+                    CameraDevice.TEMPLATE_STILL_CAPTURE,
+                )
+                builder.addTarget(reader.surface)
+                builder.setTag(CaptureTag(exposure.index))
+                builder.set(
+                    CaptureRequest.CONTROL_MODE,
+                    CameraMetadata.CONTROL_MODE_AUTO,
+                )
+                builder.set(
+                    CaptureRequest.CONTROL_AE_MODE,
+                    CameraMetadata.CONTROL_AE_MODE_OFF,
+                )
+                builder.set(
+                    CaptureRequest.CONTROL_AE_LOCK,
+                    true,
+                )
+                builder.set(
+                    CaptureRequest.CONTROL_AWB_MODE,
+                    CameraMetadata.CONTROL_AWB_MODE_AUTO,
+                )
+                builder.set(CaptureRequest.CONTROL_AWB_LOCK, true)
+                builder.set(
+                    CaptureRequest.FLASH_MODE,
+                    CameraMetadata.FLASH_MODE_OFF,
+                )
+                builder.set(
+                    CaptureRequest.SENSOR_EXPOSURE_TIME,
+                    exposure.exposureTimeNs,
+                )
+                builder.set(
+                    CaptureRequest.SENSOR_SENSITIVITY,
+                    exposure.sensitivity,
+                )
+                builder.set(
+                    CaptureRequest.SENSOR_FRAME_DURATION,
+                    exposure.frameDurationNs,
+                )
+                builder.build()
+            }
+            try {
+                captureSession.stopRepeating()
+            } catch (_: Exception) {
+            }
+            captureSession.captureBurst(requests, captureCallback, handler)
+            return completion.await()
+        } catch (e: Throwable) {
+            failure = e
+            throw e
+        }
+    }
+
+    private suspend fun openCamera(): CameraDevice =
+        suspendCancellableCoroutine { continuation ->
+            val callback = object : CameraDevice.StateCallback() {
+                override fun onOpened(camera: CameraDevice) {
+                    if (!continuation.isActive) {
+                        camera.close()
+                        return
+                    }
+                    continuation.resume(camera)
+                }
+
+                override fun onDisconnected(camera: CameraDevice) {
+                    camera.close()
+                    if (continuation.isActive) {
+                        continuation.resumeWithException(
+                            IllegalStateException("HDR camera disconnected"),
+                        )
+                    }
+                    fail(IllegalStateException("HDR camera disconnected"))
+                }
+
+                override fun onError(camera: CameraDevice, error: Int) {
+                    camera.close()
+                    val exception = IllegalStateException(
+                        "Unable to open HDR camera: $error",
+                    )
+                    if (continuation.isActive) {
+                        continuation.resumeWithException(exception)
+                    }
+                    fail(exception)
+                }
+            }
+            try {
+                cameraManager.openCamera(cameraId, callback, handler)
+            } catch (e: Exception) {
+                if (continuation.isActive) {
+                    continuation.resumeWithException(e)
+                }
+            }
+            continuation.invokeOnCancellation {
+                handler.post { device?.close() }
+            }
+        }
+
+    private fun createReaders() {
+        for (exposure in plan.exposures) {
+            val reader = ImageReader.newInstance(
+                plan.width,
+                plan.height,
+                ImageFormat.YUV_420_888,
+                1,
+            )
+            readers[exposure.index] = reader
+            reader.setOnImageAvailableListener({ imageReader ->
+                val image = try {
+                    imageReader.acquireLatestImage()
+                } catch (_: IllegalStateException) {
+                    null
+                } ?: return@setOnImageAvailableListener
+                try {
+                    if (failure != null) return@setOnImageAvailableListener
+                    val exposureIndex = readers.indexOfFirst { it === imageReader }
+                    if (exposureIndex < 0) return@setOnImageAvailableListener
+                    val exposure = plan.exposures[exposureIndex]
+                    val frame = copyFrame(exposure, image)
+                    imageFrames[exposureIndex] = frame
+                    tryComplete(exposureIndex)
+                } catch (e: Throwable) {
+                    fail(e)
+                } finally {
+                    image.close()
+                }
+            }, handler)
+        }
+    }
+
+    private suspend fun createSession(camera: CameraDevice): CameraCaptureSession =
+        suspendCancellableCoroutine { continuation ->
+            val outputs = ArrayList<Surface>()
+            previewSurface?.let { outputs.add(it) }
+            for (reader in readers) {
+                outputs.add(reader?.surface ?: error("HDR YUV reader missing"))
+            }
+            @Suppress("DEPRECATION")
+            camera.createCaptureSession(
+                outputs,
+                object : CameraCaptureSession.StateCallback() {
+                    override fun onConfigured(captureSession: CameraCaptureSession) {
+                        if (!continuation.isActive) {
+                            captureSession.close()
+                            return
+                        }
+                        continuation.resume(captureSession)
+                    }
+
+                    override fun onConfigureFailed(
+                        captureSession: CameraCaptureSession,
+                    ) {
+                        if (continuation.isActive) {
+                            continuation.resumeWithException(
+                                IllegalStateException(
+                                    "HDR capture session configuration failed",
+                                ),
+                            )
+                        }
+                    }
+                },
+                handler,
+            )
+        }
+
+    private val captureCallback = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureCompleted(
+            captureSession: CameraCaptureSession,
+            request: CaptureRequest,
+            result: TotalCaptureResult,
+        ) {
+            val tag = request.tag as? CaptureTag ?: return
+            val exposure = plan.exposures.getOrNull(tag.index) ?: return
+            val timestampNs = result.get(CaptureResult.SENSOR_TIMESTAMP)
+            val exposureTimeNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+            val sensitivity = result.get(CaptureResult.SENSOR_SENSITIVITY)
+            if (timestampNs == null ||
+                exposureTimeNs == null ||
+                sensitivity == null
+            ) {
+                fail(IllegalStateException("HDR capture result metadata missing"))
+                return
+            }
+            resultMetadata[tag.index] = ResultMetadata(
+                timestampNs = timestampNs,
+                exposureTimeNs = exposureTimeNs,
+                sensitivity = sensitivity,
+            )
+            val frame = imageFrames[tag.index]
+            if (frame != null && !HdrCapturePolicy.matchesCaptureResult(
+                    exposure = exposure,
+                    imageTimestampNs = frame.timestampNs,
+                    resultTimestampNs = timestampNs,
+                    resultExposureTimeNs = exposureTimeNs,
+                    resultSensitivity = sensitivity,
+                )
+            ) {
+                fail(IllegalStateException("HDR frame does not match request"))
+                return
+            }
+            tryComplete(tag.index)
+        }
+
+        override fun onCaptureFailed(
+            captureSession: CameraCaptureSession,
+            request: CaptureRequest,
+            failure: android.hardware.camera2.CaptureFailure,
+        ) {
+            fail(IllegalStateException("HDR capture failed: ${failure.reason}"))
+        }
+
+        override fun onCaptureSequenceAborted(
+            captureSession: CameraCaptureSession,
+            sequenceId: Int,
+        ) {
+            fail(IllegalStateException("HDR capture sequence aborted"))
+        }
+
+        override fun onCaptureBufferLost(
+            captureSession: CameraCaptureSession,
+            request: CaptureRequest,
+            target: Surface,
+            frameNumber: Long,
+        ) {
+            fail(IllegalStateException("HDR capture buffer lost"))
+        }
+    }
+
+    private fun tryComplete(index: Int) {
+        if (failure != null || closed.get()) return
+        val frame = imageFrames[index] ?: return
+        val metadata = resultMetadata[index] ?: return
+        val exposure = plan.exposures.getOrNull(index) ?: return
+        if (!HdrCapturePolicy.matchesCaptureResult(
+                exposure = exposure,
+                imageTimestampNs = frame.timestampNs,
+                resultTimestampNs = metadata.timestampNs,
+                resultExposureTimeNs = metadata.exposureTimeNs,
+                resultSensitivity = metadata.sensitivity,
+            )
+        ) {
+            fail(IllegalStateException("HDR frame does not match request"))
+            return
+        }
+        if (completedFrames < plan.frameCount) {
+            completedFrames += 1
+        }
+        onProgress?.invoke(completedFrames)
+        if (completedFrames == plan.frameCount) {
+            val frames = imageFrames.filterNotNull()
+            if (frames.size == plan.frameCount) {
+                deferred?.let { completion ->
+                    if (!completion.isCompleted) {
+                        completion.complete(
+                            HdrCapturePolicy.CapturedBracket(plan, frames),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun fail(throwable: Throwable) {
+        if (failure == null) failure = throwable
+        val completion = deferred ?: return
+        if (!completion.isCompleted) {
+            completion.completeExceptionally(throwable)
+        }
+    }
+
+    private fun copyFrame(
+        exposure: HdrCapturePolicy.Exposure,
+        image: Image,
+    ): HdrCapturePolicy.CapturedFrame {
+        val width = image.width
+        val height = image.height
+        if (width != plan.width || height != plan.height) {
+            error("HDR frame size mismatch")
+        }
+        val planes = image.planes
+        if (planes.size < 3) error("HDR frame is not YUV")
+        val yPlane = planes[0]
+        val uPlane = planes[1]
+        val vPlane = planes[2]
+        val yRowStride = yPlane.rowStride
+        val yPixelStride = yPlane.pixelStride
+        val uvRowStride = uPlane.rowStride
+        val uvPixelStride = uPlane.pixelStride
+        val y = ByteArray(width * height)
+        val uvWidth = width / 2
+        val uvHeight = height / 2
+        val u = ByteArray(uvWidth * uvHeight)
+        val v = ByteArray(uvWidth * uvHeight)
+        val yBuffer = yPlane.buffer
+        val uBuffer = uPlane.buffer
+        val vBuffer = vPlane.buffer
+        for (row in 0 until height) {
+            for (col in 0 until width) {
+                val source = row * yRowStride + col * yPixelStride
+                y[row * width + col] = if (source < yBuffer.limit()) {
+                    yBuffer.get(source)
+                } else {
+                    0
+                }
+            }
+        }
+        for (row in 0 until uvHeight) {
+            for (col in 0 until uvWidth) {
+                val source = row * uvRowStride + col * uvPixelStride
+                val target = row * uvWidth + col
+                u[target] = if (source < uBuffer.limit()) {
+                    uBuffer.get(source)
+                } else {
+                    128.toByte()
+                }
+                v[target] = if (source < vBuffer.limit()) {
+                    vBuffer.get(source)
+                } else {
+                    128.toByte()
+                }
+            }
+        }
+        return HdrCapturePolicy.CapturedFrame(
+            index = exposure.index,
+            exposure = exposure,
+            timestampNs = image.timestamp,
+            width = width,
+            height = height,
+            y = y,
+            u = u,
+            v = v,
+            yRowStride = width,
+            uvRowStride = uvWidth,
+            uvPixelStride = 1,
+        )
+    }
+
+    override suspend fun close() {
+        if (!closed.compareAndSet(false, true)) return
+        withContext(NonCancellable) {
+            runCatching { session?.close() }
+            runCatching { device?.close() }
+            for (reader in readers) {
+                runCatching { reader?.close() }
+            }
+            session = null
+            device = null
+            handler.removeCallbacksAndMessages(null)
+            thread.quitSafely()
+            val completion = deferred
+            if (completion != null && !completion.isCompleted) {
+                completion.cancel()
+            }
+        }
+    }
+
+    companion object {
+        private const val LOG_TAG = "HdrBracketCapture"
+    }
+}

@@ -65,22 +65,28 @@ check-production test test-asan test-tsan benchmark test-kotlin clean:
 	        $(KOTLIN_SRC)/models/CameraType.kt \
 	        $(KOTLIN_SRC)/models/FlashMode.kt \
 	        $(KOTLIN_SRC)/models/HdrProcessingConfig.kt \
+	        $(KOTLIN_SRC)/models/HdrCapturePolicy.kt \
+	        $(KOTLIN_SRC)/models/HdrCaptureState.kt \
 	        $(KOTLIN_SRC)/models/HdrFusionPolicy.kt \
 	        $(KOTLIN_SRC)/models/HdrBurstPolicy.kt \
 	        $(KOTLIN_SRC)/models/ManualPhotoOwnership.kt \
 	        $(KOTLIN_SRC)/models/ManualPhotoReleasePolicy.kt \
 	        $(KOTLIN_SRC)/models/CaptureRequestSession.kt \
 	        $(KOTLIN_SRC)/utils/HdrFusion.kt \
+	        $(KOTLIN_SRC)/utils/HdrCaptureController.kt \
 	        $(KOTLIN_SRC)/utils/HdrBracketPipeline.kt \
 	        $(KOTLIN_SRC)/utils/HdrBurstCollector.kt \
 	        $(KOTLIN_SRC)/utils/HdrPreviewRestoration.kt \
 	        $(KOTLIN_TEST)/ProgressTestRunner.kt \
 	        $(KOTLIN_TEST)/models/HdrFusionPolicyTest.kt \
+	        $(KOTLIN_TEST)/models/HdrCapturePolicyTest.kt \
+	        $(KOTLIN_TEST)/models/HdrCaptureStateTest.kt \
 	        $(KOTLIN_TEST)/models/HdrBurstPolicyTest.kt \
 	        $(KOTLIN_TEST)/models/ManualPhotoOwnershipTest.kt \
 	        $(KOTLIN_TEST)/models/ManualPhotoReleasePolicyTest.kt \
 	        $(KOTLIN_TEST)/models/CaptureRequestSessionTest.kt \
 	        $(KOTLIN_TEST)/utils/HdrFusionTest.kt \
+	        $(KOTLIN_TEST)/utils/HdrCaptureControllerTest.kt \
 	        $(KOTLIN_TEST)/utils/HdrBracketPipelineTest.kt \
 	        $(KOTLIN_TEST)/utils/HdrBurstCollectorTest.kt \
 	        $(KOTLIN_TEST)/utils/HdrPreviewRestorationTest.kt"; \
@@ -100,11 +106,14 @@ check-production test test-asan test-tsan benchmark test-kotlin clean:
 	        -cp "$(TEST_OUT)/classes:$$ANDROID_JAR:$$JUNIT:$$HAM:$$STDLIB:$$COROUTINES" \
 	        org.lineageos.aperture.ProgressTestRunner \
 	        org.lineageos.aperture.models.HdrFusionPolicyTest \
+	        org.lineageos.aperture.models.HdrCapturePolicyTest \
+	        org.lineageos.aperture.models.HdrCaptureStateTest \
 	        org.lineageos.aperture.models.HdrBurstPolicyTest \
 	        org.lineageos.aperture.models.ManualPhotoOwnershipTest \
 	        org.lineageos.aperture.models.ManualPhotoReleasePolicyTest \
 	        org.lineageos.aperture.models.CaptureRequestSessionTest \
 	        org.lineageos.aperture.utils.HdrFusionTest \
+	        org.lineageos.aperture.utils.HdrCaptureControllerTest \
 	        org.lineageos.aperture.utils.HdrBracketPipelineTest \
 	        org.lineageos.aperture.utils.HdrBurstCollectorTest \
 	        org.lineageos.aperture.utils.HdrPreviewRestorationTest; \
