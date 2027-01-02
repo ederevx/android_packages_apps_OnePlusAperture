@@ -8,6 +8,7 @@ package org.lineageos.aperture.utils
 import android.content.ContentResolver
 import android.content.ContentValues
 import android.location.Location
+import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
@@ -21,6 +22,18 @@ object StorageUtils {
     private const val FILENAME_FORMAT = "yyyy-MM-dd-HH-mm-ss-SSS"
     private val STORAGE_DESTINATION = "${Environment.DIRECTORY_DCIM}/Camera"
 
+    fun getPhotoContentValues(
+        mimeType: String,
+        timestamp: Long,
+    ): ContentValues = ContentValues().apply {
+        put(MediaStore.MediaColumns.DISPLAY_NAME, getTimeString(timestamp))
+        put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            put(MediaStore.Images.Media.RELATIVE_PATH, STORAGE_DESTINATION)
+        }
+        put(MediaStore.Images.Media.DATE_TAKEN, timestamp)
+    }
+
     /**
      * Returns a new ImageCapture.OutputFileOptions to use to store a photo
      */
@@ -31,14 +44,7 @@ object StorageUtils {
         timestamp: Long,
         outputStream: OutputStream? = null,
     ): ImageCapture.OutputFileOptions {
-        val contentValues = ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME, getTimeString(timestamp))
-            put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                put(MediaStore.Images.Media.RELATIVE_PATH, STORAGE_DESTINATION)
-            }
-            put(MediaStore.Images.Media.DATE_TAKEN, timestamp)
-        }
+        val contentValues = getPhotoContentValues(mimeType, timestamp)
 
         val outputFileOptions = outputStream?.let {
             ImageCapture.OutputFileOptions.Builder(it)
