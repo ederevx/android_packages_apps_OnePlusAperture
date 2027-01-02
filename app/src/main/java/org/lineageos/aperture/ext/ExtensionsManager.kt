@@ -13,4 +13,12 @@ val extensionModes = IntProgression.fromClosedRange(ExtensionMode.NONE, Extensio
 
 internal fun ExtensionsManager.getSupportedModes(
     cameraSelector: CameraSelector,
-) = extensionModes.filter { isExtensionAvailable(cameraSelector, it) }.toSet()
+): Set<Int> = buildSet {
+    add(ExtensionMode.NONE)
+
+    for (mode in extensionModes) {
+        if (mode != ExtensionMode.NONE && isExtensionAvailable(cameraSelector, mode)) {
+            add(mode)
+        }
+    }
+}

@@ -5,15 +5,23 @@
 
 package org.lineageos.aperture.models
 
+import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraMetadata
+import android.hardware.camera2.CaptureRequest
+import android.graphics.ImageFormat
+import android.media.MediaRecorder
 import android.os.Build
+import android.util.Log
+import android.util.Size
 import androidx.annotation.OptIn
 import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
+import androidx.camera.core.AspectRatio
 import androidx.camera.core.CameraInfo
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.CameraState
+import androidx.camera.core.DynamicRange
 import androidx.camera.core.ExperimentalLensFacing
 import androidx.camera.core.ExperimentalZeroShutterLag
 import androidx.camera.core.ImageCapture
@@ -36,10 +44,12 @@ import kotlin.reflect.safeCast
     ExperimentalZeroShutterLag::class,
 )
 class Camera private constructor(
-    cameraInfo: CameraInfo,
+    val cameraInfo: CameraInfo,
     val logicalZoomRatios: SortedMap<Float, Float>,
     additionalVideoFrameRates: Map<Quality, Map<FrameRate, Boolean>>,
     val supportedExtensionModes: Set<Int>,
+    internal val availableCaptureRequestKeys: Set<CaptureRequest.Key<*>>,
+    val supportsVendorVideoHdr: Boolean,
 ) {
     /**
      * The [androidx.camera.core.CameraSelector] for this camera.
@@ -70,6 +80,34 @@ class Camera private constructor(
     val exposureCompensationRange =
         cameraInfo.exposureState.exposureCompensationRange.toClosedRange<Int>()
 
+    private val hasManualSensorCapability =
+        ManualExposurePolicy.isEligibleFacing(cameraFacing) &&
+                camera2CameraInfo.getCameraCharacteristic(
+                    CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES
+                )?.contains(
+                    CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR
+                ) == true
+
+    val manualExposureLimits: ManualControls.ExposureLimits? =
+        readManualExposureLimits(availableCaptureRequestKeys)
+
+    /**
+     * Maximum exposure duration that still fits an ordinary preview frame at
+     * the camera's highest advertised non-high-speed frame rate.
+     */
+    val previewExposureLimitNs: Long? =
+        manualExposureLimits?.previewExposureTimeNs
+
+    val manualFocusLimits: ManualControls.FocusLimits? =
+        readManualFocusLimits(availableCaptureRequestKeys)
+
+    val supportedWhiteBalances = WhiteBalance.supported(
+        availableModes = camera2CameraInfo.getCameraCharacteristic(
+            CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES
+        ),
+        hasRequestKey = CaptureRequest.CONTROL_AWB_MODE in availableCaptureRequestKeys,
+    )
+
     val intrinsicZoomRatio = cameraInfo.intrinsicZoomRatio
 
     private val imageCaptureCapabilities = ImageCapture.getImageCaptureCapabilities(cameraInfo)
@@ -88,6 +126,16 @@ class Camera private constructor(
         FrameRate.fromRange(it.toClosedRange())
     }.toSet()
 
+    private val streamConfigurationMap by lazy {
+        camera2CameraInfo.getCameraCharacteristic(
+            CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP
+        )
+    }
+
+    val slowMotionProfiles: List<SlowMotionProfile> by lazy {
+        readSlowMotionProfiles()
+    }
+
     private val videoCapabilities = Recorder.getVideoCapabilities(cameraInfo)
 
     private val supportedVideoDynamicRanges = videoCapabilities.supportedDynamicRanges.map {
@@ -100,9 +148,15 @@ class Camera private constructor(
 
     val supportedVideoQualities =
         videoQualityForDynamicRanges.values.flatten().toSet().associateWith {
+            val resolution = videoCapabilities.getResolution(it, DynamicRange.SDR)
+            val minFrameDuration = resolution?.let { size -> minFrameDurationFor(size) }
+            val baseFrameRates = VideoFrameRateSupport.filter(
+                supportedVideoFrameRates,
+                minFrameDuration,
+            )
             VideoQualityInfo(
                 it,
-                supportedVideoFrameRates.toMutableSet().apply {
+                baseFrameRates.toMutableSet().apply {
                     additionalVideoFrameRates[it].orEmpty().forEach { (frameRate, remove) ->
                         if (remove) {
                             remove(frameRate)
@@ -113,33 +167,26 @@ class Camera private constructor(
                 }.toSet(),
                 videoQualityForDynamicRanges.entries.filter { dynamicRangeToQualities ->
                     dynamicRangeToQualities.value.contains(it)
-                }.map { dynamicRangeToQualities -> dynamicRangeToQualities.key }.toSet()
+                }.map { dynamicRangeToQualities -> dynamicRangeToQualities.key }.toSet(),
+                previewAspectRatio = resolution?.let { size ->
+                    PreviewAspectRatio.fromResolution(size.width, size.height)
+                } ?: PreviewAspectRatio.RATIO_16_9,
             )
         }
 
-    val supportedVideoStabilizationModes = buildList {
-        add(VideoStabilizationMode.OFF)
+    val hasVideoStabilizationRequestKey =
+        CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE in availableCaptureRequestKeys
 
-        val availableVideoStabilizationModes = camera2CameraInfo.getCameraCharacteristic(
+    val supportedVideoStabilizationModes = VideoStabilizationPolicy.supportedModes(
+        hasRequestKey = hasVideoStabilizationRequestKey,
+        advertisedModes = camera2CameraInfo.getCameraCharacteristic(
             CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES
-        ) ?: IntArray(0)
+        ),
+        supportsPreviewApi = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU,
+    )
 
-        if (
-            availableVideoStabilizationModes.contains(
-                CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON
-            )
-        ) {
-            add(VideoStabilizationMode.ON)
-        }
-        if (
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            availableVideoStabilizationModes.contains(
-                CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION
-            )
-        ) {
-            add(VideoStabilizationMode.ON_PREVIEW)
-        }
-    }
+    val supportsVideoStabilization =
+        VideoStabilizationPolicy.supports(supportedVideoStabilizationModes)
 
     val supportsZsl = cameraInfo.isZslSupported
 
@@ -262,12 +309,26 @@ class Camera private constructor(
         return supportedExtensionModes.contains(extensionMode)
     }
 
-    fun supportsCameraMode(cameraMode: CameraMode): Boolean {
-        return when (cameraMode) {
+    fun supportsCameraMode(cameraMode: CameraMode): Boolean =
+        when (cameraMode) {
+            CameraMode.PRO ->
+                (cameraFacing == CameraFacing.BACK ||
+                        cameraFacing == CameraFacing.FRONT) &&
+                        PhotoOutputFormat.JPEG in supportedPhotoOutputFormats &&
+                        (manualExposureLimits != null ||
+                                supportedWhiteBalances.isNotEmpty() ||
+                                manualFocusLimits != null)
+
+            CameraMode.PHOTO -> true
+
             CameraMode.VIDEO -> supportedVideoQualities.isNotEmpty()
-            else -> true
+
+            CameraMode.SLOW_MOTION ->
+                supportedVideoQualities.isNotEmpty() &&
+                        slowMotionProfiles.isNotEmpty()
+
+            CameraMode.QR -> true
         }
-    }
 
     private inline fun <T : Enum<T>> Camera2CameraInfo.getAndMapCameraCharacteristics(
         key: CameraCharacteristics.Key<IntArray>,
@@ -276,11 +337,212 @@ class Camera private constructor(
         mapper(it)
     }.toSet()
 
+    private fun minFrameDurationFor(size: Size): Long? {
+        val map = streamConfigurationMap ?: return null
+        val mediaRecorder = map.getOutputMinFrameDuration(
+            MediaRecorder::class.java,
+            size,
+        )
+        if (mediaRecorder > 0) {
+            return mediaRecorder
+        }
+        return map.getOutputMinFrameDuration(SurfaceTexture::class.java, size)
+            .takeIf { it > 0 }
+    }
+
+    private fun readSlowMotionProfiles(): List<SlowMotionProfile> {
+        return try {
+            val capabilities = camera2CameraInfo.getCameraCharacteristic(
+                CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES
+            ) ?: return emptyList()
+
+            if (CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_CONSTRAINED_HIGH_SPEED_VIDEO
+                    !in capabilities
+            ) {
+                return emptyList()
+            }
+
+            val streamConfigurationMap = camera2CameraInfo.getCameraCharacteristic(
+                CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP
+            ) ?: return emptyList()
+
+            val highSpeedVideoSizes = streamConfigurationMap.highSpeedVideoSizes
+                ?.toSet()
+                .orEmpty()
+            val videoCapabilities = Recorder.getHighSpeedVideoCapabilities(cameraInfo)
+                ?: return emptyList()
+            val supportedQualities = videoCapabilities.getSupportedQualities(
+                DynamicRange.SDR
+            ).toSet()
+
+            val profiles = highSpeedVideoSizes.flatMap { size ->
+                val quality = when {
+                    size.width >= 1920 && size.height >= 1080 -> Quality.FHD
+                    size.width >= 1280 && size.height >= 720 -> Quality.HD
+                    else -> return@flatMap emptyList()
+                }
+                if (quality !in supportedQualities) {
+                    return@flatMap emptyList()
+                }
+
+                val fpsRanges = streamConfigurationMap.getHighSpeedVideoFpsRangesFor(size)
+                    ?: return@flatMap emptyList()
+
+                fpsRanges.mapNotNull { range ->
+                    if (!SlowMotionCatalog.acceptsRange(range.lower, range.upper)) {
+                        return@mapNotNull null
+                    }
+                    SlowMotionProfile(quality, size, range)
+                }
+            }
+
+            val ordered = SlowMotionCatalog.ordered(
+                profiles.map { HighSpeedFormat(it.size.width, it.size.height, it.captureFrameRate) }
+            )
+            ordered.mapNotNull { format ->
+                profiles.firstOrNull {
+                    it.size.width == format.width &&
+                        it.size.height == format.height &&
+                        it.captureFrameRate == format.fps
+                }
+            }
+        } catch (e: IllegalArgumentException) {
+            logSlowMotionProfilesFailure(e)
+            emptyList()
+        } catch (e: IllegalStateException) {
+            logSlowMotionProfilesFailure(e)
+            emptyList()
+        }
+    }
+
+    private fun logSlowMotionProfilesFailure(exception: Exception) {
+        Log.w(LOG_TAG, "Unable to query slow-motion profiles for camera $cameraId", exception)
+    }
+
+    private fun readManualExposureLimits(
+        requestKeys: Set<CaptureRequest.Key<*>>,
+    ): ManualControls.ExposureLimits? {
+        if (!ManualExposurePolicy.isEligibleFacing(cameraFacing)) {
+            return null
+        }
+
+        val aeModes = camera2CameraInfo.getCameraCharacteristic(
+            CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES
+        ) ?: return null
+
+        val iso = camera2CameraInfo.getCameraCharacteristic(
+            CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE
+        ) ?: return null
+
+        val exposure = camera2CameraInfo.getCameraCharacteristic(
+            CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE
+        ) ?: return null
+
+        val maxDuration = camera2CameraInfo.getCameraCharacteristic(
+            CameraCharacteristics.SENSOR_INFO_MAX_FRAME_DURATION
+        ) ?: return null
+
+        val requiredKeys = setOf<CaptureRequest.Key<*>>(
+            CaptureRequest.CONTROL_AE_MODE,
+            CaptureRequest.SENSOR_SENSITIVITY,
+            CaptureRequest.SENSOR_EXPOSURE_TIME,
+            CaptureRequest.SENSOR_FRAME_DURATION,
+        )
+
+        return ManualControls.ExposureLimits.fromCamera(
+            hasManualSensorCapability = hasManualSensorCapability,
+            supportsAeOff = CameraMetadata.CONTROL_AE_MODE_OFF in aeModes,
+            hasRequiredRequestKeys = requestKeys.containsAll(requiredKeys),
+            sensitivityRange = iso.lower..iso.upper,
+            exposureTimeRange = exposure.lower..exposure.upper,
+            maxFrameDurationNs = maxDuration,
+            framePeriodNs = readPreviewFramePeriodNs(),
+            vendorIsoRange = readVendorIsoRange(iso.lower..iso.upper),
+        )
+    }
+
+    /**
+     * ISO range the vendor ISO/exposure priority path accepts, or null when the
+     * camera does not advertise that path. Null keeps ISO and shutter coupled.
+     */
+    private fun readVendorIsoRange(
+        sensitivityRange: IntRange,
+    ): IntRange? {
+        val modes = try {
+            camera2CameraInfo.getCameraCharacteristic(
+                QcCamera3VendorTags.ISO_AVAILABLE_MODES
+            )
+        } catch (e: IllegalArgumentException) {
+            Log.w(LOG_TAG, "Vendor ISO modes unavailable for camera $cameraId", e)
+            null
+        } catch (e: IllegalStateException) {
+            Log.w(LOG_TAG, "Vendor ISO modes unavailable for camera $cameraId", e)
+            null
+        } ?: return null
+
+        return if (modes.any { it >= QcCamera3VendorTags.MIN_ISO_MODE }) {
+            sensitivityRange
+        } else {
+            null
+        }
+    }
+
+    /**
+     * Frame period of the camera's highest advertised non-high-speed frame
+     * rate, or null when it cannot be read.
+     */
+    private fun readPreviewFramePeriodNs(): Long? {
+        val ranges = camera2CameraInfo.getCameraCharacteristic(
+            CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES
+        ) ?: return null
+
+        val fps = ranges.map { it.upper }
+            .filter { it > 0 }
+            .maxOrNull() ?: return null
+
+        return 1_000_000_000L / fps
+    }
+
+    private fun readManualFocusLimits(
+        requestKeys: Set<CaptureRequest.Key<*>>,
+    ): ManualControls.FocusLimits? {
+        if (cameraFacing != CameraFacing.BACK) {
+            return null
+        }
+
+        val afModes = camera2CameraInfo.getCameraCharacteristic(
+            CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES
+        ) ?: return null
+
+        val calibration = camera2CameraInfo.getCameraCharacteristic(
+            CameraCharacteristics.LENS_INFO_FOCUS_DISTANCE_CALIBRATION
+        )
+
+        val minimumFocusDistance = camera2CameraInfo.getCameraCharacteristic(
+            CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE
+        )
+
+        return ManualControls.FocusLimits.fromCamera(
+            isBackFacing = true,
+            hasManualSensorCapability = hasManualSensorCapability,
+            supportsAfOff = CameraMetadata.CONTROL_AF_MODE_OFF in afModes,
+            hasRequiredRequestKeys =
+                CaptureRequest.CONTROL_AF_MODE in requestKeys &&
+                        CaptureRequest.LENS_FOCUS_DISTANCE in requestKeys,
+            isCalibrated = calibration ==
+                    CameraMetadata.LENS_INFO_FOCUS_DISTANCE_CALIBRATION_CALIBRATED,
+            minimumFocusDistance = minimumFocusDistance,
+        )
+    }
+
     companion object {
+        private val LOG_TAG = Camera::class.java.simpleName
+
         fun fromCameraX(
             cameraXCameraInfo: CameraInfo,
             extensionsManager: ExtensionsManager,
             overlaysRepository: OverlaysRepository,
+            availableCaptureRequestKeys: Set<CaptureRequest.Key<*>>,
         ): Camera {
             val cameraId = Camera2CameraInfo.from(cameraXCameraInfo).cameraId
 
@@ -295,12 +557,17 @@ class Camera private constructor(
             val supportedExtensionModes = extensionsManager.getSupportedModes(
                 cameraXCameraInfo.cameraSelector
             )
+            val supportsVendorVideoHdr =
+                overlaysRepository.vendorVideoHdrCameraIds.contains(cameraId) &&
+                    cameraXCameraInfo.lensFacing == CameraSelector.LENS_FACING_BACK
 
             return Camera(
                 cameraXCameraInfo,
                 logicalZoomRatios,
                 additionalVideoFrameRates,
                 supportedExtensionModes,
+                availableCaptureRequestKeys,
+                supportsVendorVideoHdr,
             )
         }
     }
