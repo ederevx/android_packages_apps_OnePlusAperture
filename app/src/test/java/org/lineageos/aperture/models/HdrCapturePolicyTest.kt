@@ -54,7 +54,7 @@ class HdrCapturePolicyTest {
         assertEquals(3456, plan.height)
         assertEquals(HdrCapturePolicy.OUTPUT_FORMAT, plan.format)
         assertEquals(3, plan.exposures.size)
-        assertEquals(listOf(-2, 0, 2), plan.exposures.map { it.evOffset })
+        assertEquals(listOf(-1, 0, 1), plan.exposures.map { it.evOffset })
         assertEquals(
             listOf(
                 HdrCapturePolicy.Role.DARK,
@@ -64,9 +64,9 @@ class HdrCapturePolicyTest {
             plan.exposures.map { it.role },
         )
         assertEquals(1, plan.referenceIndex)
-        assertEquals(10_000_000L, plan.exposures[0].exposureTimeNs)
+        assertEquals(20_000_000L, plan.exposures[0].exposureTimeNs)
         assertEquals(40_000_000L, plan.exposures[1].exposureTimeNs)
-        assertEquals(160_000_000L, plan.exposures[2].exposureTimeNs)
+        assertEquals(80_000_000L, plan.exposures[2].exposureTimeNs)
         assertTrue(plan.timeoutMs > 0L)
         assertTrue(plan.timeoutMs >= 3_000L)
         assertTrue(plan.timeoutMs <= HdrCapturePolicy.ACQUISITION_CAP_MS)
@@ -75,7 +75,12 @@ class HdrCapturePolicyTest {
 
     @Test
     fun acceptsFrontCameraAndRejectsWrongFacingOrId() {
-        assertNotNull(HdrCapturePolicy.plan(inputs(cameraId = 1)))
+        val front = requireNotNull(HdrCapturePolicy.plan(inputs(cameraId = 1)))
+        assertEquals(listOf(-2, 0, 2), front.exposures.map { it.evOffset })
+        assertEquals(
+            listOf(10_000_000L, 40_000_000L, 160_000_000L),
+            front.exposures.map { it.exposureTimeNs },
+        )
         assertNull(HdrCapturePolicy.plan(inputs(cameraId = 0).copy(facingBack = false)))
         assertNull(HdrCapturePolicy.plan(inputs(cameraId = 1).copy(facingBack = true)))
         assertNull(HdrCapturePolicy.plan(inputs(cameraId = 2)))
@@ -273,9 +278,9 @@ class HdrCapturePolicyTest {
     fun requiresStrictlyOrderedMeasuredExposures() {
         val plan = HdrCapturePolicy.plan(inputs())!!
         val valid = listOf(
-            frame(plan, 0, 10_000_000L, 400),
+            frame(plan, 0, 20_000_000L, 400),
             frame(plan, 1, 40_000_000L, 400),
-            frame(plan, 2, 160_000_000L, 400),
+            frame(plan, 2, 80_000_000L, 400),
         )
         assertTrue(HdrCapturePolicy.hasOrderedMeasuredExposure(valid))
         assertFalse(
@@ -326,13 +331,13 @@ class HdrCapturePolicyTest {
             ),
         )!!
         val clampedFrames = listOf(
-            frame(clampedPlan, 0, 50_000_000L, 400),
+            frame(clampedPlan, 0, 100_000_000L, 400),
             frame(clampedPlan, 1, 200_000_000L, 400),
             frame(clampedPlan, 2, 200_000_000L, 400),
         )
         assertFalse(HdrCapturePolicy.hasOrderedMeasuredExposure(clampedFrames))
         val quantizedFrames = listOf(
-            frame(clampedPlan, 0, 50_000_000L, 400),
+            frame(clampedPlan, 0, 100_000_000L, 400),
             frame(clampedPlan, 1, 200_000_000L, 400),
             frame(clampedPlan, 2, 238_000_000L, 400),
         )
@@ -367,14 +372,16 @@ class HdrCapturePolicyTest {
             ),
         )
         assertEquals(1, plan.referenceIndex)
+        assertEquals(listOf(-1, 0, 1), plan.exposures.map { it.evOffset })
         assertEquals(
-            listOf(15_000_015L, 60_000_060L, 240_000_240L),
+            listOf(30_000_030L, 60_000_060L, 120_000_120L),
             plan.exposures.map { it.exposureTimeNs },
         )
         assertTrue(plan.exposures.all { it.sensitivity == 3200 })
+        assertEquals(41_666_666L, plan.exposures[0].frameDurationNs)
         val reference = plan.exposures[plan.referenceIndex]
         assertEquals(60_000_060L, reference.frameDurationNs)
-        assertEquals(3342L, plan.timeoutMs)
+        assertEquals(3222L, plan.timeoutMs)
     }
 
     @Test

@@ -26,6 +26,7 @@ internal object HdrCapturePolicy {
         QUALIFIED_WIDTH.toLong() * QUALIFIED_HEIGHT.toLong() * 3L / 2L
     const val DEFAULT_MEMORY_BUDGET_BYTES = 256L * 1024L * 1024L
     val NOMINAL_EV_OFFSETS = intArrayOf(-2, 0, 2)
+    private val REAR_EV_OFFSETS = intArrayOf(-1, 0, 1)
 
     enum class Role {
         DARK,
@@ -147,7 +148,12 @@ internal object HdrCapturePolicy {
             limits.sensitivity.first,
             limits.sensitivity.last,
         )
-        val exposures = NOMINAL_EV_OFFSETS.mapIndexed { index, ev ->
+        val offsets = if (inputs.facingBack) {
+            REAR_EV_OFFSETS
+        } else {
+            NOMINAL_EV_OFFSETS
+        }
+        val exposures = offsets.mapIndexed { index, ev ->
             val scaled = (inputs.baseExposureTimeNs.toDouble() *
                 2.0.pow(ev.toDouble())).toLong()
             val exposureNs = scaled.coerceIn(lower, upper)
