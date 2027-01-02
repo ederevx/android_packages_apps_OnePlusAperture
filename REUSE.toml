@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 version = 1
-SPDX-PackageName = "Aperture"
+SPDX-PackageName = "OnePlusAperture"
 SPDX-PackageSupplier = "The LineageOS Project"
-SPDX-PackageDownloadLocation = "https://github.com/LineageOS/android_packages_apps_Aperture"
+SPDX-PackageDownloadLocation = "https://github.com/ederevx/android_packages_apps_OnePlusAperture"
 
 [[annotations]]
 path = [".github/workflows/**", ".gitignore", "app/.gitignore", "lens_launcher/.gitignore"]
